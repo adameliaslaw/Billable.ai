@@ -12,11 +12,14 @@ All data is stored locally in `~/.billable/` (or `$BILLABLE_HOME`):
 |---|---|
 | `ledger.jsonl` | Append-only event log: timestamps, session ids, tool names, project paths, and (optionally) the first 500 characters of each prompt |
 | `overrides.json` | Your review decisions: reviewed flags, edited hours/narratives, write-offs |
-| `config.json` | Rates, firm identifiers, client/matter mappings |
+| `config.json` | Rates, firm identifiers, client/matter mappings — and, if you connect Clio, your OAuth tokens (treat this file like a credential) |
 
-There is no cloud component, no telemetry, no analytics, and no network call
-anywhere in the codebase. The dashboard server binds to `127.0.0.1` only —
-it is not reachable from other machines.
+There is no cloud component, no telemetry, and no analytics. The dashboard
+server binds to `127.0.0.1` only — it is not reachable from other machines.
+The only outbound network calls in the codebase are the ones you explicitly
+invoke with `billable clio ...`, which send reviewed time entries (dates,
+hours, narratives) to your own Clio account over TLS. The browser extension
+posts only to `127.0.0.1`.
 
 ## What is captured, and how to narrow it
 

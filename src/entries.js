@@ -82,6 +82,9 @@ function newTask(session, ev) {
     session,
     subject: ev.type === 'prompt' ? ev.detail : '',
     cwd: ev.cwd || '',
+    client: ev.client || '',
+    matter: ev.matter || '',
+    source: ev.source || 'claude-code',
     timestamps: [ev.ts],
     tools: [],
   };
@@ -90,7 +93,11 @@ function newTask(session, ev) {
 function finishTask(task, config) {
   const seconds = activeSeconds(task.timestamps, config.idleCapMinutes);
   const hours = roundHours(seconds, config.incrementHours, config.minimumHours);
-  const { client, matter } = matterFor(config, task.cwd);
+  // Explicit client/matter (web capture) beats directory routing; an
+  // explicit client without a matter bills to a matter named after it.
+  const routed = matterFor(config, task.cwd);
+  const client = task.client || routed.client;
+  const matter = task.matter || (task.client ? task.client : routed.matter);
   return {
     id: entryId(task.session, task.timestamps[0]),
     date: task.timestamps[0].slice(0, 10),
@@ -104,7 +111,7 @@ function finishTask(task, config) {
     seconds: Math.round(seconds),
     hours,
     manual: false,
-    source: 'claude-code',
+    source: task.source,
   };
 }
 

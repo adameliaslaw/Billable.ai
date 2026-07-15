@@ -219,6 +219,89 @@ test('imports claude.ai conversation exports into deduplicated sittings', () => 
   assert.strictEqual(dedupe(events, events).length, 0);
 });
 
+test('web-captured prompts carry explicit client/matter routing', () => {
+  const { eventFromHookPayload } = require('../src/hooks');
+  const config = { ...store.DEFAULT_CONFIG };
+  const ev = eventFromHookPayload(
+    { hook_event_name: 'UserPromptSubmit', session_id: 'web-abc', prompt: 'Contract review: check indemnity',
+      client: 'Acme Corp', source: 'claude-web' },
+    new Date('2026-07-15T10:00:00Z')
+  );
+  assert.strictEqual(ev.client, 'Acme Corp');
+  assert.strictEqual(ev.source, 'claude-web');
+  const events = [
+    ev,
+    { ts: '2026-07-15T10:04:00.000Z', type: 'tool', session: 'web-abc', tool: 'WebSearch' },
+    { ts: '2026-07-15T10:08:00.000Z', type: 'stop', session: 'web-abc' },
+  ];
+  const [entry] = buildEntries(events, config);
+  assert.strictEqual(entry.client, 'Acme Corp');
+  assert.strictEqual(entry.matter, 'Acme Corp'); // explicit client, no matter -> matter named after client
+  assert.strictEqual(entry.source, 'claude-web');
+  assert.strictEqual(entry.hours, 0.2); // 8 min of in-cap activity
+});
+
+test('unit economics: actual vs billed hours, flat-fee margin', () => {
+  const { buildEconomics, economicsReport } = require('../src/economics');
+  const config = { ...store.DEFAULT_CONFIG, rate: 300, flatFees: { 'Acme|ACME-001': 1000 } };
+  const entries = [
+    { client: 'Acme', matter: 'ACME-001', steps: 10, seconds: 3600, hours: 1.1, amount: 330, aiCost: 12, writeOff: false, reviewed: true },
+    { client: 'Acme', matter: 'ACME-001', steps: 5, seconds: 1800, hours: 0.6, amount: 180, aiCost: 6, writeOff: true, reviewed: true },
+    { client: 'Beta', matter: 'BETA-002', steps: 2, seconds: 720, hours: 0.2, amount: 60, aiCost: 1, writeOff: false, reviewed: false },
+  ];
+  const rows = buildEconomics(entries, config);
+  assert.strictEqual(rows.length, 2);
+  const acme = rows.find((r) => r.client === 'Acme');
+  assert.strictEqual(acme.actualHours, 1.5); // includes written-off work: it still cost time
+  assert.strictEqual(acme.billedHours, 1.1); // write-off excluded from billed
+  assert.strictEqual(acme.aiCost, 18);
+  assert.strictEqual(acme.flatFee, 1000);
+  assert.strictEqual(acme.margin, 982);
+  assert.strictEqual(acme.effectiveRate, Math.round((1000 / 1.5) * 100) / 100);
+  assert.match(economicsReport(rows, config), /Eff\. rate\/hr/);
+});
+
+test('Clio push: only reviewed+mapped entries, correct payload, records clioId', async () => {
+  const { pushEntries, classifyForPush, activityBody } = require('../src/clio');
+  const config = {
+    ...store.DEFAULT_CONFIG,
+    rate: 250,
+    clioMatters: { 'Acme|ACME-001': 777 },
+    clio: { accessToken: 'tok', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  };
+  const entries = [
+    { id: 'e1', date: '2026-07-15', client: 'Acme', matter: 'ACME-001', description: 'Drafted motion.', hours: 0.3, amount: 75, reviewed: true, writeOff: false },
+    { id: 'e2', date: '2026-07-15', client: 'Acme', matter: 'ACME-001', description: 'x', hours: 0.1, amount: 25, reviewed: false, writeOff: false },
+    { id: 'e3', date: '2026-07-15', client: 'Zeta', matter: 'Z-1', description: 'x', hours: 0.1, amount: 25, reviewed: true, writeOff: false },
+    { id: 'e4', date: '2026-07-15', client: 'Acme', matter: 'ACME-001', description: 'x', hours: 0.1, amount: 25, reviewed: true, writeOff: true },
+  ];
+  const { ready, skipped } = classifyForPush(entries, config, { e1: {} });
+  assert.strictEqual(ready.length, 1);
+  assert.deepStrictEqual(skipped, { unreviewed: 1, unmapped: 1, writeOff: 1, alreadyPushed: 0 });
+
+  const body = activityBody(entries[0], 777, config);
+  assert.strictEqual(body.data.quantity, 1080); // 0.3 hr in seconds
+  assert.strictEqual(body.data.price, 250);
+  assert.strictEqual(body.data.matter.id, 777);
+
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    return { ok: true, json: async () => ({ data: { id: 9001 } }), text: async () => '' };
+  };
+  const { results } = await pushEntries(entries, config, {}, { fetchImpl });
+  assert.strictEqual(results.length, 1);
+  assert.strictEqual(results[0].clioId, 9001);
+  assert.match(calls[0].url, /\/api\/v4\/activities\.json$/);
+  assert.match(calls[0].opts.headers.authorization, /Bearer tok/);
+  assert.strictEqual(store.readOverrides().e1.clioId, 9001);
+
+  // Dry run performs no API calls and records nothing.
+  const dry = await pushEntries(entries, config, {}, { dryRun: true, fetchImpl: () => { throw new Error('no calls in dry run'); } });
+  assert.strictEqual(dry.results.length, 1);
+  assert.strictEqual(dry.results[0].dryRun, true);
+});
+
 test('dashboard server: entries, override, capture API', async () => {
   const { createServer } = require('../src/server');
   const server = createServer();

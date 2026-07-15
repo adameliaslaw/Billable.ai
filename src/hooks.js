@@ -44,12 +44,17 @@ function installHooks(file) {
 }
 
 // Translate a Claude Code hook payload (JSON on stdin) into a ledger event.
+// Web-capture sources (browser extension) send the same shape plus optional
+// client/matter, since chat sessions have no project directory to route by.
 function eventFromHookPayload(payload, now = new Date()) {
   const base = {
     ts: now.toISOString(),
     session: payload.session_id || 'unknown',
     cwd: payload.cwd || '',
   };
+  if (typeof payload.client === 'string' && payload.client) base.client = payload.client.slice(0, 200);
+  if (typeof payload.matter === 'string' && payload.matter) base.matter = payload.matter.slice(0, 200);
+  if (typeof payload.source === 'string' && payload.source) base.source = payload.source.slice(0, 40);
   switch (payload.hook_event_name) {
     case 'UserPromptSubmit':
       return { ...base, type: 'prompt', detail: String(payload.prompt || '').slice(0, 500) };

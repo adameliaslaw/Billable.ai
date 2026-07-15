@@ -27,6 +27,13 @@ Commands:
   status                       Today's billable summary
   report [--from D] [--to D] [--client C] [--matter M]
          [--format text|csv|html|ledes] [--out FILE]
+  economics [--from D] [--to D]    Per-matter unit economics: actual hours,
+                               AI cost, effective rate, flat-fee margin
+  fee <client> <matter> <amount>   Record a flat fee for a matter (economics)
+  clio connect                 Authorize Clio (needs clioClientId/Secret set)
+  clio matters                 List Clio matters and ids
+  clio map <client> <matter> <clio-matter-id>   Map a matter to Clio
+  clio push [--from D] [--to D] [--dry-run]     Push reviewed entries to Clio
   config [key value]           Show config, or set a value (rate, aiCostPerHour,
                                timekeeper, firmName, firmId, capturePrompts,
                                incrementHours, minimumHours, idleCapMinutes, ...)
@@ -206,6 +213,82 @@ async function main() {
       } else {
         console.log(output);
       }
+      return;
+    }
+
+    case 'economics': {
+      const { buildEconomics, economicsReport } = require('../src/economics');
+      const entries = filterEntries(buildEntries(store.readEvents(), config, store.readOverrides()), {
+        from: args.from,
+        to: args.to,
+      });
+      console.log(economicsReport(buildEconomics(entries, config), config));
+      return;
+    }
+
+    case 'fee': {
+      const [client, matter, amount] = args._;
+      if (!client || !matter || !(Number(amount) >= 0)) {
+        console.error('Usage: billable fee <client> <matter> <amount>');
+        process.exitCode = 1;
+        return;
+      }
+      config.flatFees = config.flatFees || {};
+      config.flatFees[`${client}|${matter}`] = Number(amount);
+      store.writeConfig(config);
+      console.log(`Flat fee for ${client} / ${matter}: ${Number(amount).toFixed(2)}`);
+      return;
+    }
+
+    case 'clio': {
+      const clio = require('../src/clio');
+      const [sub, ...subArgs] = args._;
+      if (sub === 'connect') {
+        await clio.connect(config);
+        console.log('Connected to Clio.');
+        return;
+      }
+      if (sub === 'matters') {
+        const matters = await clio.listMatters(config);
+        for (const m of matters) {
+          console.log(`${String(m.id).padEnd(12)} ${m.number || ''}  ${m.client || ''} — ${m.description || ''}`);
+        }
+        if (!matters.length) console.log('(no open matters found)');
+        return;
+      }
+      if (sub === 'map') {
+        const [client, matter, id] = subArgs;
+        if (!client || !matter || !id) {
+          console.error('Usage: billable clio map <client> <matter> <clio-matter-id>');
+          process.exitCode = 1;
+          return;
+        }
+        config.clioMatters = config.clioMatters || {};
+        config.clioMatters[`${client}|${matter}`] = Number(id);
+        store.writeConfig(config);
+        console.log(`${client} / ${matter} -> Clio matter ${id}`);
+        return;
+      }
+      if (sub === 'push') {
+        const entries = filterEntries(buildEntries(store.readEvents(), config, store.readOverrides()), {
+          from: args.from,
+          to: args.to,
+        });
+        const { results, skipped } = await clio.pushEntries(entries, config, store.readOverrides(), {
+          dryRun: !!args['dry-run'],
+        });
+        const verb = args['dry-run'] ? 'Would push' : 'Pushed';
+        console.log(`${verb} ${results.length} entries to Clio.`);
+        const reasons = Object.entries(skipped).filter(([, n]) => n > 0);
+        if (reasons.length) {
+          console.log('Skipped: ' + reasons.map(([k, n]) => `${n} ${k}`).join(', '));
+          if (skipped.unreviewed) console.log('  (review entries first: billable serve)');
+          if (skipped.unmapped) console.log('  (map matters first: billable clio map ...)');
+        }
+        return;
+      }
+      console.error('Usage: billable clio <connect|matters|map|push>');
+      process.exitCode = 1;
       return;
     }
 

@@ -69,8 +69,43 @@ can write to.
 | Surface | How |
 |---|---|
 | **Claude Code** | Automatic, via hooks installed by `billable init` |
-| **claude.ai chat / Cowork** | `billable import conversations.json` — parses your [claude.ai data export](https://claude.ai) into per-sitting entries reconstructed from message timestamps (re-import safe; deduplicated) |
+| **claude.ai chat — live** | The [Matterproof Capture browser extension](extension/) posts activity to your local ledger as you chat, tagged to a client/matter you pick in the popup |
+| **claude.ai chat — retroactive** | `billable import conversations.json` — parses your claude.ai data export into per-sitting entries reconstructed from message timestamps (re-import safe; deduplicated) |
 | **Anything else** | `billable add --minutes 18 --desc "..." --client "Acme"` or `POST http://127.0.0.1:4321/api/log` |
+
+## Clio sync
+
+Push attorney-reviewed entries into Clio Manage as time entries, so
+Matterproof feeds your billing system of record instead of replacing it.
+Only entries that are **reviewed**, **not written off**, **mapped to a Clio
+matter**, and **not already pushed** go out — the review workflow is the
+gate. (Experimental: exercised against mocked API responses, not yet a live
+Clio account.)
+
+```bash
+# One-time: create an app at Clio → Settings → Developer Applications
+# with redirect URI http://127.0.0.1:53682/callback
+billable config clioClientId <id>
+billable config clioClientSecret <secret>
+billable clio connect
+billable clio matters                          # list Clio matters + ids
+billable clio map "Acme Corp" "ACME-001" 12345
+billable clio push --from 2026-07-01 --dry-run # then again without --dry-run
+```
+
+## Unit economics (flat-fee pricing)
+
+For flat-fee and hybrid practices, the same ledger answers the pricing
+question: what does each matter actually cost to produce?
+
+```bash
+billable fee "Acme Corp" "ACME-001" 5000   # record the flat fee
+billable economics --from 2026-07-01
+```
+
+Shows per-matter **actual (unrounded) hours**, billed hours, fees, AI cost,
+the **effective realized rate per actual hour**, and flat-fee margin —
+written-off time still counts as production cost, because it was.
 
 ## How time is computed
 
@@ -113,6 +148,9 @@ billable add                    Record a manual time entry
 billable import <file>          Import a claude.ai data export
 billable status                 Today's totals
 billable report                 Timesheet (text | csv | html | ledes)
+billable economics              Per-matter unit economics / flat-fee margins
+billable fee <c> <m> <amount>   Record a flat fee for a matter
+billable clio <subcommand>      connect | matters | map | push
 billable config [key value]     Show or set configuration
 billable matter <dir> <c> <m>   Bill a project directory to a client/matter
 ```
