@@ -1,0 +1,24 @@
+{
+  "name": "billable-ai",
+  "version": "0.1.0",
+  "description": "Track Claude's work like an attorney bills time - automatic timekeeping for Claude Code sessions with 6-minute increments, activity codes, and invoice exports",
+  "license": "MIT",
+  "type": "commonjs",
+  "bin": {
+    "billable": "bin/billable.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test/run.js"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "time-tracking",
+    "billing",
+    "legal",
+    "timekeeping"
+  ]
+}
