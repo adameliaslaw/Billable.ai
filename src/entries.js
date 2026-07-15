@@ -26,6 +26,9 @@ function buildEntries(events, config, overrides = {}) {
       manual.push(ev);
       continue;
     }
+    // Only activity events become time; audit records (payment_request, ...)
+    // live in the ledger but are never billable.
+    if (!['prompt', 'tool', 'stop'].includes(ev.type)) continue;
     const key = ev.session || 'unknown';
     if (!sessions.has(key)) sessions.set(key, []);
     sessions.get(key).push(ev);

@@ -302,6 +302,65 @@ test('Clio push: only reviewed+mapped entries, correct payload, records clioId',
   assert.strictEqual(dry.results[0].dryRun, true);
 });
 
+test('LawPay link: gated on review, amount in cents, marks entries billed', () => {
+  const { buildPaymentRequest, markRequested } = require('../src/lawpay');
+  const { buildEntries } = require('../src/entries');
+  const config = {
+    ...store.DEFAULT_CONFIG,
+    rate: 250,
+    firmName: 'Adam Elias Law',
+    lawpayPageUrl: 'https://secure.lawpay.com/pages/testfirm/operating',
+  };
+  const entries = [
+    { id: 'p1', date: '2026-07-10', client: 'Acme', matter: 'ACME-001', description: 'Drafted will package.',
+      steps: 5, seconds: 3600, hours: 1.0, amount: 250, aiCost: 6, reviewed: true, writeOff: false },
+    { id: 'p2', date: '2026-07-11', client: 'Acme', matter: 'ACME-001', description: 'x',
+      steps: 2, seconds: 600, hours: 0.2, amount: 50, aiCost: 1, reviewed: false, writeOff: false },
+  ];
+  const req = buildPaymentRequest(entries, config, { email: 'client@example.com' });
+  assert.strictEqual(req.included.length, 1); // unreviewed entry excluded
+  assert.strictEqual(req.skipped.unreviewed, 1);
+  assert.strictEqual(req.amountCents, 25600); // $250 fees + $6 AI cost, in cents
+  const url = new URL(req.url);
+  assert.strictEqual(url.origin + url.pathname, 'https://secure.lawpay.com/pages/testfirm/operating');
+  assert.strictEqual(url.searchParams.get('amount'), '25600');
+  assert.strictEqual(url.searchParams.get('email'), 'client@example.com');
+  assert.strictEqual(url.searchParams.get('reference'), req.reference);
+  assert.match(url.searchParams.get('description'), /Adam Elias Law — Legal services, 2026-07-10 — 1\.0 hours/);
+  assert.strictEqual(url.searchParams.get('readOnlyFields'), 'amount,description');
+
+  // Marking stamps overrides and logs an audit event that never becomes time.
+  markRequested(req);
+  assert.strictEqual(store.readOverrides().p1.lawpayRef, req.reference);
+  const auditEvents = store.readEvents().filter((e) => e.type === 'payment_request');
+  assert.strictEqual(auditEvents.length, 1);
+  assert.deepStrictEqual(auditEvents[0].entryIds, ['p1']);
+  const rebuilt = buildEntries(store.readEvents(), config, store.readOverrides());
+  assert.ok(!rebuilt.some((e) => e.session === 'unknown')); // audit event not billable
+
+  // Second request skips already-billed work.
+  const again = (() => { try { return buildPaymentRequest(entries, config, {}); } catch (e) { return e; } })();
+  assert.ok(again instanceof Error); // p1 billed, p2 unreviewed -> nothing billable
+  assert.match(again.message, /1 alreadyBilled/);
+
+  // Unconfigured page URL fails with setup guidance.
+  const noPage = (() => { try { return buildPaymentRequest(entries, { ...config, lawpayPageUrl: '' }, {}); } catch (e) { return e; } })();
+  assert.match(noPage.message, /lawpayPageUrl/);
+});
+
+test('HTML statement embeds a Pay Now button when payUrl is given', () => {
+  const { htmlInvoice } = require('../src/report');
+  const config = { ...store.DEFAULT_CONFIG, rate: 250 };
+  const entries = [{ id: 'x', date: '2026-07-10', client: 'Acme', matter: 'M', code: 'A103',
+    description: 'Work.', steps: 1, seconds: 600, hours: 0.2, amount: 50, aiCost: 0, reviewed: true, writeOff: false }];
+  const html = htmlInvoice(entries, config, { payUrl: 'https://secure.lawpay.com/pages/f/operating?amount=5000' });
+  assert.match(html, /class="paybtn"/);
+  assert.match(html, /Pay Now — \$50\.00/);
+  assert.match(html, /secure\.lawpay\.com/);
+  const plain = htmlInvoice(entries, config, {});
+  assert.ok(!plain.includes('class="paybtn"')); // style rule exists, button element doesn't
+});
+
 test('dashboard server: entries, override, capture API', async () => {
   const { createServer } = require('../src/server');
   const server = createServer();

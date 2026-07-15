@@ -34,6 +34,11 @@ Commands:
   clio matters                 List Clio matters and ids
   clio map <client> <matter> <clio-matter-id>   Map a matter to Clio
   clio push [--from D] [--to D] [--dry-run]     Push reviewed entries to Clio
+  lawpay link [--from D] [--to D] [--client C] [--matter M]
+              [--email E] [--desc TEXT] [--out statement.html] [--dry-run]
+                               Generate a pre-filled LawPay payment link (and
+                               optionally a statement with a Pay Now button)
+                               from reviewed, unbilled entries
   config [key value]           Show config, or set a value (rate, aiCostPerHour,
                                timekeeper, firmName, firmId, capturePrompts,
                                incrementHours, minimumHours, idleCapMinutes, ...)
@@ -289,6 +294,60 @@ async function main() {
       }
       console.error('Usage: billable clio <connect|matters|map|push>');
       process.exitCode = 1;
+      return;
+    }
+
+    case 'lawpay': {
+      const { buildPaymentRequest, markRequested } = require('../src/lawpay');
+      const [sub] = args._;
+      if (sub !== 'link') {
+        console.error('Usage: billable lawpay link [--from D] [--to D] [--client C] [--matter M]\n' +
+          '                [--email E] [--desc TEXT] [--out statement.html] [--dry-run]');
+        process.exitCode = 1;
+        return;
+      }
+      const entries = filterEntries(buildEntries(store.readEvents(), config, store.readOverrides()), {
+        from: args.from,
+        to: args.to,
+        client: args.client,
+        matter: args.matter,
+      });
+      let request;
+      try {
+        request = buildPaymentRequest(entries, config, {
+          from: args.from,
+          to: args.to,
+          email: args.email,
+          description: args.desc,
+        });
+      } catch (err) {
+        console.error(err.message);
+        process.exitCode = 1;
+        return;
+      }
+      const cur = config.currency === 'USD' ? '$' : config.currency + ' ';
+      console.log(`Payment request ${request.reference}: ${cur}${(request.amountCents / 100).toFixed(2)}` +
+        ` for ${request.included.length} entries (${request.totals.hours.toFixed(1)} hrs)`);
+      console.log(`Description: ${request.description}`);
+      const reasons = Object.entries(request.skipped).filter(([, n]) => n > 0);
+      if (reasons.length) console.log('Excluded: ' + reasons.map(([k, n]) => `${n} ${k}`).join(', '));
+      console.log('\n' + request.url + '\n');
+      if (args.out) {
+        const html = '<!doctype html><html><head><meta charset="utf-8">' +
+          htmlInvoice(request.included, config, {
+            from: args.from,
+            to: args.to,
+            payUrl: request.url,
+          }) + '</html>';
+        fs.writeFileSync(args.out, html);
+        console.log(`Statement with Pay Now button: ${args.out}`);
+      }
+      if (args['dry-run']) {
+        console.log('(dry run: entries NOT marked as billed; link is usable but unrecorded)');
+      } else {
+        markRequested(request);
+        console.log(`Marked ${request.included.length} entries as billed under ${request.reference}.`);
+      }
       return;
     }
 

@@ -93,6 +93,29 @@ billable clio map "Acme Corp" "ACME-001" 12345
 billable clio push --from 2026-07-01 --dry-run # then again without --dry-run
 ```
 
+## LawPay payment links
+
+Turn a period of reviewed entries into a pre-filled LawPay payment link —
+and a client-ready statement with a **Pay Now** button. Uses LawPay's
+Payment Page URL parameters, so there are **no API keys and no OAuth**:
+just the public page URL from LawPay → Payment Pages.
+
+```bash
+billable config lawpayPageUrl https://secure.lawpay.com/pages/<yourfirm>/operating
+
+billable lawpay link --from 2026-07-01 --to 2026-07-31 --client "Acme Corp" \
+                     --email client@example.com --out statement.html
+```
+
+This prints the payment URL (amount in cents, locked description, unique
+`MP-` reference) and writes an HTML statement whose Pay Now button opens it.
+Only entries that are **reviewed, not written off, and not already on a
+previous payment request** are included; included entries are stamped with
+the request reference so work is never double-billed, and each request is
+logged to the ledger as an audit record. Use `--dry-run` to preview without
+marking. The `MP-` reference round-trips through LawPay, so receipts
+reconcile to the exact entries they paid for.
+
 ## Unit economics (flat-fee pricing)
 
 For flat-fee and hybrid practices, the same ledger answers the pricing
@@ -151,6 +174,7 @@ billable report                 Timesheet (text | csv | html | ledes)
 billable economics              Per-matter unit economics / flat-fee margins
 billable fee <c> <m> <amount>   Record a flat fee for a matter
 billable clio <subcommand>      connect | matters | map | push
+billable lawpay link            Payment link + statement from reviewed entries
 billable config [key value]     Show or set configuration
 billable matter <dir> <c> <m>   Bill a project directory to a client/matter
 ```
