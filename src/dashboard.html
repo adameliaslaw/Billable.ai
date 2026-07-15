@@ -52,6 +52,33 @@
   tr.writeoff td:last-child, tr.writeoff td:nth-last-child(2) { text-decoration: none; }
   .empty { padding: 2.5rem; text-align: center; color: var(--muted); }
   footer { margin-top: 1.2rem; color: var(--muted); font-size: .78rem; }
+  h2 { font: 700 1.05rem Georgia, serif; margin: 1.8rem 0 .6rem; }
+  .payform { display: flex; flex-wrap: wrap; gap: .6rem; align-items: end;
+             padding: .9rem 1.1rem; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  .payform label { display: flex; flex-direction: column; font-size: .75rem; color: var(--muted);
+                   text-transform: uppercase; letter-spacing: .05em; gap: .2rem; }
+  .check { display: flex; align-items: center; gap: .4rem; font-size: .85rem; }
+  #payresult { margin-top: .8rem; padding: .8rem 1rem; border: 1px solid var(--good); border-radius: 8px;
+               font-size: .85rem; word-break: break-all; display: none; }
+  #payresult.err { border-color: var(--warn); color: var(--warn); }
+  .status-paid { color: var(--good); font-weight: 600; white-space: nowrap; }
+  .status-due { color: var(--warn); font-weight: 600; white-space: nowrap; }
+
+  /* Phone layout */
+  @media (max-width: 640px) {
+    header { padding: .9rem 1rem .7rem; }
+    h1 { font-size: 1.2rem; } h1 small { display: block; margin: .15rem 0 0; }
+    main { padding: .6rem .8rem 2rem; }
+    .bar, .payform { gap: .5rem; }
+    .bar label, .payform label { flex: 1 1 44%; }
+    .bar input, .bar select, .payform input { width: 100%; }
+    button { padding: .5rem .7rem; } /* bigger touch targets */
+    .summary { gap: .9rem; padding: .7rem .8rem; }
+    .summary div { min-width: 5rem; }
+    .summary b { font-size: 1.1rem; }
+    table { font-size: .8rem; }
+    .desc { min-width: 14rem; }
+  }
 </style>
 </head>
 <body>
@@ -84,6 +111,24 @@
       <tbody id="rows"></tbody>
     </table>
     <div class="empty" id="empty" hidden>No time entries for this period.</div>
+  </div>
+
+  <h2>Payments</h2>
+  <div class="payform">
+    <label>Client email <input type="email" id="payEmail" placeholder="client@example.com"></label>
+    <span class="check"><input type="checkbox" id="paySend"><label for="paySend" style="margin:0;text-transform:none;font-size:.85rem;color:inherit;">Email the request (SendGrid)</label></span>
+    <button class="primary" id="payGo" title="Builds a LawPay link from the reviewed, unbilled entries matching the filters above">Request payment for filtered entries</button>
+  </div>
+  <div id="payresult"></div>
+
+  <div class="wrap">
+    <table>
+      <thead><tr>
+        <th>Date</th><th>Reference</th><th>Description</th><th class="num">Amount</th><th>Status</th><th></th>
+      </tr></thead>
+      <tbody id="reqRows"></tbody>
+    </table>
+    <div class="empty" id="reqEmpty" hidden>No payment requests yet.</div>
   </div>
 
   <footer>
@@ -125,6 +170,8 @@ async function load() {
   sel.innerHTML = '<option value="">All clients</option>' +
     data.clients.map((c) => `<option${c === current ? ' selected' : ''}>${esc(c)}</option>`).join('');
 
+  await loadRequests();
+
   const rows = $('#rows');
   rows.innerHTML = data.entries.map((e) => `
     <tr data-id="${e.id}" class="${e.writeOff ? 'writeoff' : ''}">
@@ -153,11 +200,11 @@ async function override(id, patch) {
 
 document.addEventListener('click', async (ev) => {
   const btn = ev.target.closest('button.pill');
-  if (btn) {
+  if (btn && btn.dataset.f) { // entry-row toggles only; payment pills handled elsewhere
     const id = btn.closest('tr').dataset.id;
     const entry = state.entries.find((e) => e.id === id);
     const f = btn.dataset.f;
-    return override(id, { [f]: !entry[f], ...(f === 'writeOff' ? {} : {}) });
+    return override(id, { [f]: !entry[f] });
   }
   const span = ev.target.closest('.editable');
   if (span && !span.isContentEditable) {
@@ -193,6 +240,60 @@ $('#reviewAll').addEventListener('click', async () => {
 });
 document.querySelectorAll('button[data-x]').forEach((b) =>
   b.addEventListener('click', () => window.open('/export.' + b.dataset.x + '?' + query(), '_blank')));
+
+async function loadRequests() {
+  const data = await (await fetch('/api/requests')).json();
+  const rows = $('#reqRows');
+  rows.innerHTML = data.requests.map((r) => `
+    <tr data-ref="${esc(r.reference)}">
+      <td class="date">${esc(r.date)}</td>
+      <td class="code">${esc(r.reference)}</td>
+      <td>${esc(r.description)}${r.email ? `<br><small style="color:var(--muted)">${esc(r.email)}</small>` : ''}</td>
+      <td class="num">${money(r.amountCents / 100)}</td>
+      <td>${r.paid ? `<span class="status-paid">✓ Paid ${esc(r.paidAt)}</span>` : '<span class="status-due">Outstanding</span>'}</td>
+      <td>${r.paid ? '' : '<button class="pill" data-paid>Mark paid</button>'}</td>
+    </tr>`).join('');
+  $('#reqEmpty').hidden = data.requests.length > 0;
+  // Outstanding A/R tile joins the summary strip.
+  const due = data.outstandingCents / 100;
+  document.querySelectorAll('#summary .ar').forEach((el) => el.remove());
+  $('#summary').insertAdjacentHTML('beforeend',
+    `<div class="ar"><b style="color:${due > 0 ? 'var(--warn)' : 'var(--good)'}">${money(due)}</b><span>outstanding</span></div>`);
+}
+
+$('#payGo').addEventListener('click', async () => {
+  const body = {};
+  for (const k of ['from', 'to', 'client']) { const v = $('#' + k).value; if (v) body[k] = v; }
+  const email = $('#payEmail').value.trim();
+  if (email) body.email = email;
+  body.send = $('#paySend').checked;
+  const res = await fetch('/api/lawpay/link', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json();
+  const box = $('#payresult');
+  box.style.display = 'block';
+  if (!res.ok) {
+    box.className = 'err';
+    box.textContent = data.error;
+    return;
+  }
+  box.className = '';
+  box.innerHTML = `<b>${esc(data.reference)}</b> — ${money(data.amountCents / 100)} for ${data.included} entries` +
+    (data.emailed ? ' · <b>emailed to client</b>' : '') +
+    `<br><a href="${esc(data.url)}" target="_blank">${esc(data.url)}</a>` +
+    ` <button class="pill" id="copyLink">Copy link</button>`;
+  $('#copyLink').addEventListener('click', () => navigator.clipboard.writeText(data.url));
+  await load();
+});
+
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-paid]');
+  if (!btn) return;
+  const reference = btn.closest('tr').dataset.ref;
+  const res = await fetch('/api/requests/paid', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reference }) });
+  if (res.ok) await loadRequests();
+});
 
 load();
 </script>

@@ -116,6 +116,27 @@ logged to the ledger as an audit record. Use `--dry-run` to preview without
 marking. The `MP-` reference round-trips through LawPay, so receipts
 reconcile to the exact entries they paid for.
 
+Add `--send` to email the request to the client — a firm-branded payment
+email with a Pay Now button, sent via SendGrid:
+
+```bash
+billable config sendgridApiKey <key>       # kept out of the dashboard API
+billable config firmEmail adam@yourfirm.com
+billable lawpay link --client "Acme Corp" --email client@example.com --send
+```
+
+Track what's owed and settle it when you see the payment land in LawPay:
+
+```bash
+billable lawpay requests        # every request + outstanding balance
+billable lawpay paid MP-abc123  # record a payment (append-only audit event)
+```
+
+The dashboard has the same loop under **Payments**: generate a link from the
+filtered entries (optionally emailing it), see outstanding requests with an
+A/R tile in the summary, and mark them paid — all phone-friendly, so you can
+review entries and send a payment request from your pocket.
+
 ## Unit economics (flat-fee pricing)
 
 For flat-fee and hybrid practices, the same ledger answers the pricing
@@ -174,7 +195,9 @@ billable report                 Timesheet (text | csv | html | ledes)
 billable economics              Per-matter unit economics / flat-fee margins
 billable fee <c> <m> <amount>   Record a flat fee for a matter
 billable clio <subcommand>      connect | matters | map | push
-billable lawpay link            Payment link + statement from reviewed entries
+billable lawpay link            Payment link + statement/email from reviewed entries
+billable lawpay requests        List payment requests + outstanding balance
+billable lawpay paid <ref>      Record that a payment request was paid
 billable config [key value]     Show or set configuration
 billable matter <dir> <c> <m>   Bill a project directory to a client/matter
 ```

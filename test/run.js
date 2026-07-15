@@ -361,6 +361,58 @@ test('HTML statement embeds a Pay Now button when payUrl is given', () => {
   assert.ok(!plain.includes('class="paybtn"')); // style rule exists, button element doesn't
 });
 
+test('payment requests: list, outstanding balance, mark paid, no double-settle', () => {
+  const { listRequests, outstanding, markPaid } = require('../src/lawpay');
+  const events = [
+    { ts: '2026-07-10T12:00:00Z', type: 'payment_request', reference: 'MP-aaa', amountCents: 25600, description: 'July services', entryIds: ['p1'], email: 'c@x.com' },
+    { ts: '2026-07-12T12:00:00Z', type: 'payment_request', reference: 'MP-bbb', amountCents: 10000, description: 'More work', entryIds: ['p2'] },
+    { ts: '2026-07-13T12:00:00Z', type: 'payment_received', reference: 'MP-aaa', amountCents: 25600 },
+  ];
+  const requests = listRequests(events);
+  assert.strictEqual(requests.length, 2);
+  assert.strictEqual(requests[0].paid, true);
+  assert.strictEqual(requests[0].paidAt, '2026-07-13');
+  assert.strictEqual(requests[0].email, 'c@x.com');
+  assert.strictEqual(requests[1].paid, false);
+  assert.strictEqual(outstanding(requests), 10000);
+
+  const settled = markPaid('MP-bbb', events); // appends to the real (temp) ledger
+  assert.strictEqual(settled.amountCents, 10000);
+  const dbl = (() => { try { return markPaid('MP-aaa', events); } catch (e) { return e; } })();
+  assert.match(dbl.message, /already marked paid/);
+  const unknown = (() => { try { return markPaid('MP-zzz', events); } catch (e) { return e; } })();
+  assert.match(unknown.message, /No payment request/);
+});
+
+test('payment email: branded template and SendGrid payload', async () => {
+  const { buildPaymentEmail, sendPaymentEmail } = require('../src/email');
+  const config = { ...store.DEFAULT_CONFIG, firmName: 'Adam Elias Law', firmEmail: 'adam@adameliaslaw.com',
+    firmPhone: '555-0100', sendgridApiKey: 'SG.test' };
+  const { subject, html } = buildPaymentEmail(config, {
+    clientName: 'Jane Doe', amountCents: 25600,
+    description: 'Legal services <July>', payUrl: 'https://secure.lawpay.com/pages/f/operating?amount=25600',
+  });
+  assert.strictEqual(subject, 'Payment Request — $256.00 — Adam Elias Law');
+  assert.match(html, /Dear Jane Doe/);
+  assert.match(html, /Legal services &lt;July&gt;/); // client data is escaped
+  assert.match(html, /Pay Now — \$256\.00/);
+  assert.match(html, /CONFIDENTIALITY NOTICE/);
+
+  const calls = [];
+  const fetchImpl = async (url, opts) => { calls.push({ url, opts }); return { ok: true }; };
+  await sendPaymentEmail(config, { to: 'jane@x.com', clientName: 'Jane Doe', amountCents: 25600,
+    description: 'd', payUrl: 'https://x' }, fetchImpl);
+  assert.strictEqual(calls[0].url, 'https://api.sendgrid.com/v3/mail/send');
+  const body = JSON.parse(calls[0].opts.body);
+  assert.strictEqual(body.personalizations[0].to[0].email, 'jane@x.com');
+  assert.strictEqual(body.from.email, 'adam@adameliaslaw.com');
+  assert.match(calls[0].opts.headers.authorization, /Bearer SG\.test/);
+
+  const noKey = await sendPaymentEmail({ ...config, sendgridApiKey: '' }, { to: 'x@x.com' }, fetchImpl)
+    .catch((e) => e);
+  assert.match(noKey.message, /SendGrid not configured/);
+});
+
 test('dashboard server: entries, override, capture API', async () => {
   const { createServer } = require('../src/server');
   const server = createServer();
@@ -396,6 +448,31 @@ test('dashboard server: entries, override, capture API', async () => {
 
     const bad = await fetch(base + '/api/log', { method: 'POST', body: '{"nope":1}' });
     assert.strictEqual(bad.status, 400);
+
+    // Payment loop over HTTP: link from reviewed entries -> listed -> paid.
+    store.writeConfig({ ...store.readConfig(), lawpayPageUrl: 'https://secure.lawpay.com/pages/t/operating', rate: 100 });
+    const linkRes = await fetch(base + '/api/lawpay/link', {
+      method: 'POST', body: JSON.stringify({ client: 'Acme' }),
+    });
+    assert.strictEqual(linkRes.status, 200);
+    const link = await linkRes.json();
+    assert.ok(link.url.startsWith('https://secure.lawpay.com/pages/t/operating?'));
+    assert.ok(link.included >= 1);
+    const reqData = await (await fetch(base + '/api/requests')).json();
+    const listed = reqData.requests.find((r) => r.reference === link.reference);
+    assert.ok(listed && !listed.paid);
+    assert.strictEqual(reqData.outstandingCents >= link.amountCents, true);
+    const paidRes = await fetch(base + '/api/requests/paid', {
+      method: 'POST', body: JSON.stringify({ reference: link.reference }),
+    });
+    assert.strictEqual(paidRes.status, 200);
+    const after2 = await (await fetch(base + '/api/requests')).json();
+    assert.strictEqual(after2.requests.find((r) => r.reference === link.reference).paid, true);
+    // Second link for the same entries: everything is already billed.
+    const again = await fetch(base + '/api/lawpay/link', {
+      method: 'POST', body: JSON.stringify({ client: 'Acme' }),
+    });
+    assert.strictEqual(again.status, 400);
   } finally {
     server.close();
   }

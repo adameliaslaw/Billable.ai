@@ -13,8 +13,11 @@ const { textReport, csvReport, htmlInvoice } = require('./report');
 const { ledesExport } = require('./ledes');
 const { eventFromHookPayload } = require('./hooks');
 
+// sendgridApiKey is deliberately NOT exposed through the config API —
+// it stays CLI/file-only so no local page can read it.
 const CONFIG_KEYS = [
   'timekeeper', 'timekeeperId', 'timekeeperClass', 'firmName', 'firmId',
+  'firmEmail', 'firmPhone', 'lawpayPageUrl',
   'rate', 'aiCostPerHour', 'currency', 'incrementHours', 'minimumHours',
   'idleCapMinutes', 'capturePrompts', 'defaultClient', 'defaultMatter',
 ];
@@ -106,6 +109,71 @@ function createServer() {
         if (!event) return send(res, 400, { error: 'unrecognized event' });
         store.appendEvent(event);
         return send(res, 200, { ok: true });
+      }
+
+      if (route === 'GET /api/requests') {
+        const { listRequests, outstanding } = require('./lawpay');
+        const requests = listRequests(store.readEvents());
+        return send(res, 200, { requests, outstandingCents: outstanding(requests) });
+      }
+
+      if (route === 'POST /api/lawpay/link') {
+        const { buildPaymentRequest, markRequested } = require('./lawpay');
+        const body = JSON.parse(await readBody(req));
+        const config = store.readConfig();
+        const q = new URLSearchParams();
+        for (const k of ['from', 'to', 'client', 'matter']) if (body[k]) q.set(k, body[k]);
+        const { entries } = loadEntries(q);
+        let request;
+        try {
+          request = buildPaymentRequest(entries, config, {
+            from: body.from,
+            to: body.to,
+            email: body.email,
+            description: body.desc,
+          });
+        } catch (err) {
+          return send(res, 400, { error: err.message });
+        }
+        let emailed = false;
+        if (body.send && !body.dryRun) {
+          if (!body.email) return send(res, 400, { error: 'send requires an email address' });
+          const { sendPaymentEmail } = require('./email');
+          try {
+            await sendPaymentEmail(config, {
+              to: body.email,
+              clientName: body.client || '',
+              amountCents: request.amountCents,
+              description: request.description,
+              payUrl: request.url,
+            });
+            emailed = true;
+          } catch (err) {
+            return send(res, 502, { error: `Email failed: ${err.message}. Entries were NOT marked.` });
+          }
+        }
+        if (!body.dryRun) markRequested(request);
+        return send(res, 200, {
+          url: request.url,
+          reference: request.reference,
+          amountCents: request.amountCents,
+          description: request.description,
+          included: request.included.length,
+          skipped: request.skipped,
+          emailed,
+          dryRun: !!body.dryRun,
+        });
+      }
+
+      if (route === 'POST /api/requests/paid') {
+        const { markPaid } = require('./lawpay');
+        const { reference } = JSON.parse(await readBody(req));
+        try {
+          const paid = markPaid(reference, store.readEvents());
+          return send(res, 200, { ok: true, reference, amountCents: paid.amountCents });
+        } catch (err) {
+          return send(res, 400, { error: err.message });
+        }
       }
 
       if (route === 'GET /api/config') {

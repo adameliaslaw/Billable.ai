@@ -35,10 +35,14 @@ Commands:
   clio map <client> <matter> <clio-matter-id>   Map a matter to Clio
   clio push [--from D] [--to D] [--dry-run]     Push reviewed entries to Clio
   lawpay link [--from D] [--to D] [--client C] [--matter M]
-              [--email E] [--desc TEXT] [--out statement.html] [--dry-run]
-                               Generate a pre-filled LawPay payment link (and
-                               optionally a statement with a Pay Now button)
-                               from reviewed, unbilled entries
+              [--email E] [--desc TEXT] [--out statement.html]
+              [--send] [--dry-run]
+                               Generate a pre-filled LawPay payment link from
+                               reviewed, unbilled entries; --out writes a
+                               statement with a Pay Now button; --send emails
+                               the request via SendGrid
+  lawpay requests              List payment requests + outstanding balance
+  lawpay paid <MP-reference>   Record that a payment request was paid
   config [key value]           Show config, or set a value (rate, aiCostPerHour,
                                timekeeper, firmName, firmId, capturePrompts,
                                incrementHours, minimumHours, idleCapMinutes, ...)
@@ -298,11 +302,58 @@ async function main() {
     }
 
     case 'lawpay': {
-      const { buildPaymentRequest, markRequested } = require('../src/lawpay');
-      const [sub] = args._;
+      const { buildPaymentRequest, markRequested, listRequests, outstanding, markPaid } = require('../src/lawpay');
+      const [sub, ...subArgs] = args._;
+      const cur = config.currency === 'USD' ? '$' : config.currency + ' ';
+
+      if (sub === 'requests') {
+        const requests = listRequests(store.readEvents());
+        if (!requests.length) {
+          console.log('No payment requests yet. Create one with: billable lawpay link');
+          return;
+        }
+        for (const r of requests) {
+          console.log(`${r.date}  ${r.reference}  ${(cur + (r.amountCents / 100).toFixed(2)).padStart(10)}  ` +
+            `${r.paid ? `PAID ${r.paidAt}` : 'OUTSTANDING'}  ${r.description}`);
+        }
+        const due = outstanding(requests);
+        console.log(`\nOutstanding: ${cur}${(due / 100).toFixed(2)} across ${requests.filter((r) => !r.paid).length} requests`);
+        return;
+      }
+
+      if (sub === 'paid') {
+        const [reference] = subArgs;
+        if (!reference) {
+          console.error('Usage: billable lawpay paid <MP-reference>');
+          process.exitCode = 1;
+          return;
+        }
+        try {
+          const req = markPaid(reference, store.readEvents());
+          console.log(`Marked ${reference} paid: ${cur}${(req.amountCents / 100).toFixed(2)} — ${req.description}`);
+        } catch (err) {
+          console.error(err.message);
+          process.exitCode = 1;
+        }
+        return;
+      }
+
       if (sub !== 'link') {
-        console.error('Usage: billable lawpay link [--from D] [--to D] [--client C] [--matter M]\n' +
-          '                [--email E] [--desc TEXT] [--out statement.html] [--dry-run]');
+        console.error('Usage: billable lawpay <link|requests|paid>\n' +
+          '  link [--from D] [--to D] [--client C] [--matter M]\n' +
+          '       [--email E] [--desc TEXT] [--out statement.html] [--send] [--dry-run]\n' +
+          '  requests                 List payment requests and outstanding balance\n' +
+          '  paid <MP-reference>      Record that a request was paid');
+        process.exitCode = 1;
+        return;
+      }
+      if (args.send && args['dry-run']) {
+        console.error('--send and --dry-run cannot be combined: sending IS the request.');
+        process.exitCode = 1;
+        return;
+      }
+      if (args.send && !args.email) {
+        console.error('--send requires --email <client address>.');
         process.exitCode = 1;
         return;
       }
@@ -325,7 +376,6 @@ async function main() {
         process.exitCode = 1;
         return;
       }
-      const cur = config.currency === 'USD' ? '$' : config.currency + ' ';
       console.log(`Payment request ${request.reference}: ${cur}${(request.amountCents / 100).toFixed(2)}` +
         ` for ${request.included.length} entries (${request.totals.hours.toFixed(1)} hrs)`);
       console.log(`Description: ${request.description}`);
@@ -345,8 +395,27 @@ async function main() {
       if (args['dry-run']) {
         console.log('(dry run: entries NOT marked as billed; link is usable but unrecorded)');
       } else {
+        if (args.send) {
+          const { sendPaymentEmail } = require('../src/email');
+          try {
+            const sent = await sendPaymentEmail(config, {
+              to: args.email,
+              clientName: args.client || '',
+              amountCents: request.amountCents,
+              description: request.description,
+              payUrl: request.url,
+            });
+            console.log(`Emailed payment request to ${sent.to} ("${sent.subject}")`);
+          } catch (err) {
+            console.error(`Email failed: ${err.message}`);
+            console.error('The link above is still valid; entries were NOT marked. Fix and retry.');
+            process.exitCode = 1;
+            return;
+          }
+        }
         markRequested(request);
         console.log(`Marked ${request.included.length} entries as billed under ${request.reference}.`);
+        console.log(`Track it: billable lawpay requests · settle it: billable lawpay paid ${request.reference}`);
       }
       return;
     }

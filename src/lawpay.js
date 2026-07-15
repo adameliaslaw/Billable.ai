@@ -86,6 +86,7 @@ function buildPaymentRequest(entries, config, { from, to, email, description } =
     reference,
     amountCents,
     description: desc,
+    email: email || '',
     included: ready,
     skipped,
     totals: t,
@@ -106,7 +107,61 @@ function markRequested(request) {
     amountCents: request.amountCents,
     entryIds: request.included.map((e) => e.id),
     description: request.description,
+    email: request.email,
   });
 }
 
-module.exports = { buildPaymentRequest, classifyForBilling, markRequested, referenceFor };
+// Accounts receivable for payment links: every generated request and every
+// recorded payment is an append-only ledger event, so the A/R trail is as
+// evidence-grade as the time itself.
+function listRequests(events) {
+  const requests = [];
+  const received = new Map();
+  for (const ev of events) {
+    if (ev.type === 'payment_request') {
+      requests.push({
+        ts: ev.ts,
+        date: (ev.ts || '').slice(0, 10),
+        reference: ev.reference,
+        amountCents: ev.amountCents,
+        description: ev.description,
+        entryIds: ev.entryIds || [],
+        email: ev.email || '',
+      });
+    }
+    if (ev.type === 'payment_received') received.set(ev.reference, ev);
+  }
+  for (const r of requests) {
+    const p = received.get(r.reference);
+    r.paid = !!p;
+    r.paidAt = p ? (p.ts || '').slice(0, 10) : null;
+  }
+  return requests;
+}
+
+function outstanding(requests) {
+  let cents = 0;
+  for (const r of requests) if (!r.paid) cents += r.amountCents;
+  return cents;
+}
+
+// Record that a request was paid (you saw it land in LawPay). Returns the
+// request; throws on unknown reference or double payment.
+function markPaid(reference, events) {
+  const requests = listRequests(events);
+  const req = requests.find((r) => r.reference === reference);
+  if (!req) throw new Error(`No payment request ${reference}. List them with: billable lawpay requests`);
+  if (req.paid) throw new Error(`${reference} was already marked paid on ${req.paidAt}.`);
+  store.appendEvent({
+    ts: new Date().toISOString(),
+    type: 'payment_received',
+    reference,
+    amountCents: req.amountCents,
+  });
+  return req;
+}
+
+module.exports = {
+  buildPaymentRequest, classifyForBilling, markRequested, referenceFor,
+  listRequests, outstanding, markPaid,
+};
