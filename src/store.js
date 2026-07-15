@@ -19,9 +19,19 @@ function configPath() {
   return path.join(homeDir(), 'config.json');
 }
 
+function overridesPath() {
+  return path.join(homeDir(), 'overrides.json');
+}
+
 const DEFAULT_CONFIG = {
   timekeeper: 'Claude (AI assistant)',
+  timekeeperId: 'AI1', // LEDES timekeeper id
+  timekeeperClass: 'OT', // LEDES classification (PT partner, AS associate, PL paralegal, OT other)
+  firmName: '',
+  firmId: '',
   rate: 0, // hourly rate in dollars; 0 = report hours only
+  aiCostPerHour: 0, // AI usage cost passed through as a disclosed expense (ABA Op. 512)
+  capturePrompts: true, // set false to keep prompt text out of the ledger entirely
   currency: 'USD',
   incrementHours: 0.1, // bill in 6-minute increments, attorney style
   minimumHours: 0.1, // minimum charge per task
@@ -72,6 +82,25 @@ function readEvents() {
   return events;
 }
 
+// Per-entry attorney adjustments (review status, edited hours/narrative,
+// write-offs) live outside the append-only ledger, keyed by entry id, so the
+// raw activity record is never altered — the ledger stays evidence-grade.
+function readOverrides() {
+  try {
+    return JSON.parse(fs.readFileSync(overridesPath(), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function writeOverride(id, patch) {
+  const all = readOverrides();
+  all[id] = { ...all[id], ...patch };
+  fs.mkdirSync(homeDir(), { recursive: true });
+  fs.writeFileSync(overridesPath(), JSON.stringify(all, null, 2) + '\n');
+  return all[id];
+}
+
 function matterFor(config, cwd) {
   if (cwd) {
     // Longest-prefix match so nested projects resolve to the most specific matter.
@@ -95,10 +124,13 @@ module.exports = {
   homeDir,
   ledgerPath,
   configPath,
+  overridesPath,
   DEFAULT_CONFIG,
   readConfig,
   writeConfig,
   appendEvent,
   readEvents,
+  readOverrides,
+  writeOverride,
   matterFor,
 };

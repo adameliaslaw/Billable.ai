@@ -4,11 +4,20 @@
 // A "task" runs from a user prompt until the assistant stops (or the next
 // prompt begins). Each task becomes one time entry, like a line on a
 // timesheet: date, client/matter, narrative, hours, amount.
+//
+// Entries carry a stable id (hash of session + start time) so attorney
+// review decisions — reviewed, edited hours/narrative, write-offs — can be
+// stored as overrides without ever mutating the append-only ledger.
 
+const crypto = require('crypto');
 const { roundHours, activeSeconds, narrative, activityCode, truncate } = require('./billing');
 const { matterFor } = require('./store');
 
-function buildEntries(events, config) {
+function entryId(session, ts) {
+  return crypto.createHash('sha1').update(`${session}|${ts}`).digest('hex').slice(0, 12);
+}
+
+function buildEntries(events, config, overrides = {}) {
   // Group events by Claude session, then split each session into tasks.
   const sessions = new Map();
   const manual = [];
@@ -46,6 +55,7 @@ function buildEntries(events, config) {
 
   for (const ev of manual) {
     const m = {
+      id: entryId('manual', `${ev.ts}|${ev.minutes}|${ev.description || ''}`),
       date: (ev.ts || '').slice(0, 10),
       ts: ev.ts,
       session: 'manual',
@@ -54,13 +64,15 @@ function buildEntries(events, config) {
       code: ev.code || 'A111',
       description: ev.description || 'Attended to matter.',
       steps: 0,
+      seconds: Math.round((ev.minutes || 0) * 60),
       hours: roundHours((ev.minutes || 0) * 60, config.incrementHours, config.minimumHours),
       manual: true,
+      source: ev.source || 'manual',
     };
-    m.amount = round2(m.hours * (config.rate || 0));
     entries.push(m);
   }
 
+  for (const e of entries) applyOverride(e, overrides[e.id], config);
   entries.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
   return entries;
 }
@@ -79,7 +91,8 @@ function finishTask(task, config) {
   const seconds = activeSeconds(task.timestamps, config.idleCapMinutes);
   const hours = roundHours(seconds, config.incrementHours, config.minimumHours);
   const { client, matter } = matterFor(config, task.cwd);
-  const entry = {
+  return {
+    id: entryId(task.session, task.timestamps[0]),
     date: task.timestamps[0].slice(0, 10),
     ts: task.timestamps[0],
     session: task.session,
@@ -91,9 +104,33 @@ function finishTask(task, config) {
     seconds: Math.round(seconds),
     hours,
     manual: false,
+    source: 'claude-code',
   };
-  entry.amount = round2(hours * (config.rate || 0));
-  return entry;
+}
+
+// Apply attorney review decisions and compute money fields. Overrides win
+// over derived values; the amount is always recomputed last so edited hours
+// and write-offs price correctly.
+function applyOverride(entry, o, config) {
+  if (o) {
+    if (o.hours != null) entry.hours = Number(o.hours);
+    if (o.description) entry.description = String(o.description);
+    if (o.client) entry.client = String(o.client);
+    if (o.matter) entry.matter = String(o.matter);
+    if (o.code) entry.code = String(o.code);
+    entry.reviewed = !!o.reviewed;
+    entry.writeOff = !!o.writeOff;
+  } else {
+    entry.reviewed = false;
+    entry.writeOff = false;
+  }
+  entry.amount = entry.writeOff ? 0 : round2(entry.hours * (config.rate || 0));
+  // AI usage cost pass-through is based on unrounded actual runtime, not
+  // billed tenths — it's a disclosed expense, not a fee (ABA Op. 512).
+  entry.aiCost =
+    !entry.manual && (config.aiCostPerHour || 0) > 0 && !entry.writeOff
+      ? round2((entry.seconds / 3600) * config.aiCostPerHour)
+      : 0;
 }
 
 function round2(n) {
@@ -114,12 +151,25 @@ function totals(entries) {
   let hours = 0;
   let amount = 0;
   let steps = 0;
+  let aiCost = 0;
+  let unreviewed = 0;
   for (const e of entries) {
-    hours += e.hours;
-    amount += e.amount;
+    if (!e.writeOff) {
+      hours += e.hours;
+      amount += e.amount;
+    }
     steps += e.steps;
+    aiCost += e.aiCost || 0;
+    if (!e.reviewed) unreviewed++;
   }
-  return { hours: Number(hours.toFixed(2)), amount: round2(amount), steps, count: entries.length };
+  return {
+    hours: Number(hours.toFixed(2)),
+    amount: round2(amount),
+    aiCost: round2(aiCost),
+    steps,
+    unreviewed,
+    count: entries.length,
+  };
 }
 
-module.exports = { buildEntries, filterEntries, totals, truncate };
+module.exports = { buildEntries, filterEntries, totals, entryId, truncate };

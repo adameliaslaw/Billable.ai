@@ -142,6 +142,123 @@ test('hook install is idempotent and preserves existing settings', () => {
   assert.strictEqual(settings.hooks.Stop.length, 2); // existing hook kept
 });
 
+test('overrides adjust entries without touching the ledger', () => {
+  const { entryId } = require('../src/entries');
+  const config = { ...store.DEFAULT_CONFIG, rate: 100, aiCostPerHour: 6 };
+  const events = [
+    { ts: '2026-07-15T10:00:00.000Z', type: 'prompt', session: 's9', detail: 'x' },
+    { ts: '2026-07-15T10:30:00.000Z', type: 'tool', session: 's9', tool: 'Read' },
+    { ts: '2026-07-15T10:30:30.000Z', type: 'stop', session: 's9' },
+  ];
+  const id = entryId('s9', '2026-07-15T10:00:00.000Z');
+  const plain = buildEntries(events, config)[0];
+  assert.strictEqual(plain.reviewed, false);
+  assert.ok(plain.aiCost > 0); // pass-through computed from actual runtime
+  const adjusted = buildEntries(events, config, {
+    [id]: { reviewed: true, hours: 0.3, description: 'Reviewed discovery responses.' },
+  })[0];
+  assert.strictEqual(adjusted.reviewed, true);
+  assert.strictEqual(adjusted.hours, 0.3);
+  assert.strictEqual(adjusted.amount, 30);
+  assert.strictEqual(adjusted.description, 'Reviewed discovery responses.');
+  const writtenOff = buildEntries(events, config, { [id]: { writeOff: true } })[0];
+  assert.strictEqual(writtenOff.amount, 0);
+  assert.strictEqual(writtenOff.aiCost, 0);
+  assert.strictEqual(totals([writtenOff]).hours, 0);
+});
+
+test('LEDES 1998B export has well-formed rows', () => {
+  const { ledesExport, FIELDS } = require('../src/ledes');
+  const config = { ...store.DEFAULT_CONFIG, rate: 250, timekeeperId: 'AI1', firmId: 'AEL' };
+  const entries = [
+    { id: 'a', date: '2026-07-15', client: 'Acme', matter: 'ACME-001', code: 'A103',
+      description: 'Drafted motion | with pipes', steps: 5, seconds: 600, hours: 0.2,
+      amount: 50, aiCost: 1.25, manual: false, reviewed: true, writeOff: false },
+    { id: 'b', date: '2026-07-15', client: 'Acme', matter: 'ACME-001', code: 'A104',
+      description: 'written off', steps: 2, seconds: 60, hours: 0.1,
+      amount: 0, aiCost: 0, manual: false, reviewed: true, writeOff: true },
+  ];
+  const out = ledesExport(entries, config, { invoiceNumber: 'INV-1' });
+  const lines = out.trim().split('\n');
+  assert.strictEqual(lines[0], 'LEDES1998B[]');
+  assert.strictEqual(lines.length, 4); // header x2 + fee line + expense line (write-off excluded)
+  for (const line of lines.slice(1)) {
+    assert.ok(line.endsWith('[]'));
+    assert.strictEqual(line.slice(0, -2).split('|').length, FIELDS.length);
+  }
+  assert.ok(!lines[2].includes('| with pipes')); // delimiter stripped from narrative
+  assert.match(lines[3], /\|E\|/); // AI cost as expense line
+  assert.match(lines[3], /E124/);
+});
+
+test('imports claude.ai conversation exports into deduplicated sittings', () => {
+  const { parseClaudeExport, dedupe } = require('../src/importers');
+  const config = { ...store.DEFAULT_CONFIG };
+  const t = (h, m) => new Date(Date.UTC(2026, 6, 14, h, m)).toISOString();
+  const data = [
+    {
+      uuid: 'c1',
+      name: 'Venue transfer research',
+      chat_messages: [
+        { sender: 'human', created_at: t(9, 0) },
+        { sender: 'assistant', created_at: t(9, 4) },
+        { sender: 'human', created_at: t(9, 10) },
+        // 5 hour gap -> new sitting
+        { sender: 'assistant', created_at: t(14, 10) },
+        { sender: 'human', created_at: t(14, 20) },
+      ],
+    },
+    { uuid: 'c2', name: '', chat_messages: [] }, // ignored: no timestamps
+  ];
+  const events = parseClaudeExport(data, { client: 'Acme' }, config);
+  assert.strictEqual(events.length, 2); // two sittings
+  assert.strictEqual(events[0].importKey, 'c1#0');
+  assert.match(events[0].description, /Venue transfer research/);
+  assert.ok(events[0].minutes >= 10);
+  // Re-import is a no-op once the first batch is in the ledger.
+  assert.strictEqual(dedupe(events, events).length, 0);
+});
+
+test('dashboard server: entries, override, capture API', async () => {
+  const { createServer } = require('../src/server');
+  const server = createServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const page = await (await fetch(base + '/')).text();
+    assert.match(page, /Matterproof/);
+
+    // Capture a manual event through the API, then see it in entries.
+    const logRes = await fetch(base + '/api/log', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'manual', minutes: 30, description: 'API-captured research', client: 'Acme' }),
+    });
+    assert.strictEqual(logRes.status, 200);
+    const data = await (await fetch(base + '/api/entries')).json();
+    const entry = data.entries.find((e) => e.description === 'API-captured research');
+    assert.ok(entry);
+    assert.strictEqual(entry.reviewed, false);
+
+    // Review it via override and confirm it sticks.
+    await fetch(base + '/api/override', {
+      method: 'POST',
+      body: JSON.stringify({ id: entry.id, reviewed: true, hours: 0.4 }),
+    });
+    const after = await (await fetch(base + '/api/entries')).json();
+    const reviewed = after.entries.find((e) => e.id === entry.id);
+    assert.strictEqual(reviewed.reviewed, true);
+    assert.strictEqual(reviewed.hours, 0.4);
+
+    const ledes = await (await fetch(base + '/export.ledes')).text();
+    assert.match(ledes, /^LEDES1998B\[\]/);
+
+    const bad = await fetch(base + '/api/log', { method: 'POST', body: '{"nope":1}' });
+    assert.strictEqual(bad.status, 400);
+  } finally {
+    server.close();
+  }
+});
+
 test('CLI end to end: log -> status -> report', () => {
   const bin = path.resolve(__dirname, '..', 'bin', 'billable.js');
   const env = { ...process.env };
@@ -165,10 +282,20 @@ test('CLI end to end: log -> status -> report', () => {
   assert.match(csv, /date,client,matter,activity_code/);
 
   const html = run(['report', '--format', 'html']);
-  assert.match(html, /Statement of AI Services/);
+  assert.match(html, /Statement of AI-Assisted Services/);
+
+  const ledes = run(['report', '--format', 'ledes']);
+  assert.match(ledes, /^LEDES1998B\[\]/);
 
   const malformed = run(['log'], 'not json'); // must not throw
   assert.strictEqual(malformed, '');
+
+  // Privacy mode: prompt text stays out of the ledger.
+  run(['config', 'capturePrompts', 'false']);
+  run(['log'], JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'cli2', prompt: 'SECRET CLIENT FACTS' }));
+  run(['config', 'capturePrompts', 'true']);
+  const ledger = fs.readFileSync(path.join(process.env.BILLABLE_HOME, 'ledger.jsonl'), 'utf8');
+  assert.ok(!ledger.includes('SECRET CLIENT FACTS'));
 });
 
 process.on('exit', () => {

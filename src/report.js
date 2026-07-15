@@ -19,7 +19,7 @@ function textReport(entries, config, title) {
     lines.push('(no time entries)');
     return lines.join('\n');
   }
-  const header = ['Date', 'Client', 'Matter', 'Code', 'Description', 'Steps', 'Hours'];
+  const header = ['Date', 'Client', 'Matter', 'Code', 'Description', 'Steps', 'Hours', 'Rev'];
   if (showAmount) header.push('Amount');
   const rows = entries.map((e) => {
     const row = [
@@ -30,8 +30,9 @@ function textReport(entries, config, title) {
       truncate(e.description, 58),
       String(e.steps || ''),
       e.hours.toFixed(1),
+      e.reviewed ? '✓' : '·',
     ];
-    if (showAmount) row.push(money(e.amount, config.currency));
+    if (showAmount) row.push(e.writeOff ? 'N/C' : money(e.amount, config.currency));
     return row;
   });
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
@@ -41,7 +42,9 @@ function textReport(entries, config, title) {
   for (const row of rows) lines.push(fmt(row));
   lines.push('');
   let summary = `Total: ${t.count} entries, ${t.steps} steps, ${t.hours.toFixed(1)} hours`;
-  if (showAmount) summary += `, ${money(t.amount, config.currency)}`;
+  if (showAmount) summary += `, ${money(t.amount, config.currency)} in fees`;
+  if (t.aiCost > 0) summary += ` + ${money(t.aiCost, config.currency)} AI costs`;
+  if (t.unreviewed) summary += ` (${t.unreviewed} awaiting attorney review)`;
   lines.push(summary);
   return lines.join('\n');
 }
@@ -52,7 +55,7 @@ function csvReport(entries, config) {
     return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   const rows = [
-    ['date', 'client', 'matter', 'activity_code', 'timekeeper', 'description', 'steps', 'hours', 'rate', 'amount'],
+    ['date', 'client', 'matter', 'activity_code', 'timekeeper', 'description', 'steps', 'hours', 'rate', 'amount', 'ai_cost', 'reviewed', 'no_charge', 'source', 'entry_id'],
   ];
   for (const e of entries) {
     rows.push([
@@ -66,6 +69,11 @@ function csvReport(entries, config) {
       e.hours.toFixed(1),
       (config.rate || 0).toFixed(2),
       e.amount.toFixed(2),
+      (e.aiCost || 0).toFixed(2),
+      e.reviewed ? 'yes' : 'no',
+      e.writeOff ? 'yes' : 'no',
+      e.source || '',
+      e.id,
     ]);
   }
   return rows.map((r) => r.map(esc).join(',')).join('\n') + '\n';
@@ -91,13 +99,13 @@ function htmlInvoice(entries, config, { title, from, to } = {}) {
       const st = totals(list);
       const rows = list
         .map(
-          (e) => `<tr>
+          (e) => `<tr${e.writeOff ? ' class="nc"' : ''}>
   <td class="date">${escapeHtml(e.date)}</td>
   <td class="code">${escapeHtml(e.code)}</td>
-  <td>${escapeHtml(e.description)}</td>
+  <td>${escapeHtml(e.description)}${e.writeOff ? ' <em>(no charge)</em>' : ''}</td>
   <td class="num">${e.steps || ''}</td>
   <td class="num">${e.hours.toFixed(1)}</td>
-  ${showAmount ? `<td class="num">${money(e.amount, config.currency)}</td>` : ''}
+  ${showAmount ? `<td class="num">${e.writeOff ? 'N/C' : money(e.amount, config.currency)}</td>` : ''}
 </tr>`
         )
         .join('\n');
@@ -124,6 +132,7 @@ function htmlInvoice(entries, config, { title, from, to } = {}) {
   tfoot td { border-top: 2px solid #1a1a1a; font-weight: 700; }
   .num { text-align: right; white-space: nowrap; }
   .date, .code { white-space: nowrap; }
+  tr.nc td { opacity: .55; }
   .grand { margin-top: 2rem; border-top: 3px double #1a1a1a; padding-top: .75rem; text-align: right; font-size: 1.05rem; }
   .disclaimer { margin-top: 2rem; color: #777; font-size: .8rem; }
   @media (prefers-color-scheme: dark) {
@@ -136,15 +145,17 @@ function htmlInvoice(entries, config, { title, from, to } = {}) {
   }
 </style>
 <header>
-  <h1>${escapeHtml(title || 'Statement of AI Services')}</h1>
-  <div class="meta">Timekeeper: ${escapeHtml(config.timekeeper)}${showAmount ? ` · Rate: ${money(config.rate, config.currency)}/hr` : ''} · Period: ${escapeHtml(period)}</div>
+  <h1>${escapeHtml(title || 'Statement of AI-Assisted Services')}</h1>
+  <div class="meta">${config.firmName ? escapeHtml(config.firmName) + ' · ' : ''}Timekeeper: ${escapeHtml(config.timekeeper)}${showAmount ? ` · Rate: ${money(config.rate, config.currency)}/hr` : ''} · Period: ${escapeHtml(period)}</div>
 </header>
 ${sections || '<p>No time entries for this period.</p>'}
 <div class="grand">
-  <strong>Total: ${t.hours.toFixed(1)} hours${showAmount ? ` · ${money(t.amount, config.currency)}` : ''}</strong>
-  <div class="meta">${t.count} entries · ${t.steps} recorded steps</div>
+  <strong>Fees: ${t.hours.toFixed(1)} hours${showAmount ? ` · ${money(t.amount, config.currency)}` : ''}</strong>
+  ${t.aiCost > 0 ? `<div>AI usage costs (disclosed pass-through): ${money(t.aiCost, config.currency)}</div>
+  <div><strong>Total: ${money(t.amount + t.aiCost, config.currency)}</strong></div>` : ''}
+  <div class="meta">${t.count} entries · ${t.steps} recorded steps${t.unreviewed ? ` · ${t.unreviewed} awaiting attorney review` : ' · all entries attorney-reviewed'}</div>
 </div>
-<p class="disclaimer">Generated by Billable.ai from recorded Claude activity. Hours are rounded to ${config.incrementHours.toFixed(1)}-hour increments (minimum ${config.minimumHours.toFixed(1)}) with idle gaps capped at ${config.idleCapMinutes} minutes.</p>
+<p class="disclaimer">Generated by Matterproof from contemporaneously recorded AI activity. Hours reflect actual recorded work — never time "saved" — rounded to ${config.incrementHours.toFixed(1)}-hour increments (minimum ${config.minimumHours.toFixed(1)}) with idle gaps capped at ${config.idleCapMinutes} minutes. See ABA Formal Op. 512 on billing for AI-assisted work.</p>
 `;
 }
 

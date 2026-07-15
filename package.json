@@ -1,7 +1,7 @@
 {
-  "name": "billable-ai",
-  "version": "0.1.0",
-  "description": "Track Claude's work like an attorney bills time - automatic timekeeping for Claude Code sessions with 6-minute increments, activity codes, and invoice exports",
+  "name": "matterproof",
+  "version": "0.2.0",
+  "description": "Proof of work for every matter: an evidence-grade ledger of AI work kept like a timesheet - attorney review workflow, 6-minute increments, UTBMS codes, LEDES 1998B export, local-only",
   "license": "MIT",
   "type": "commonjs",
   "bin": {
