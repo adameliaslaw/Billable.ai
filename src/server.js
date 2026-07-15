@@ -1,8 +1,15 @@
 'use strict';
-// Matterproof local dashboard + capture API. Zero dependencies, binds to
-// 127.0.0.1 only: the ledger, and any client-confidential text in it, never
-// leaves the machine.
+// Matterproof local dashboard + capture API. Zero dependencies. Binds to
+// 127.0.0.1 by default: the ledger, and any client-confidential text in it,
+// never leaves the machine.
+//
+// Optional LAN mode (billable serve --lan) binds to other interfaces so a
+// phone on the same network can use the dashboard. LAN requests must carry
+// the serve token (query param on first visit -> HttpOnly cookie after);
+// loopback requests stay exempt so Claude Code hooks and the browser
+// extension keep working unauthenticated on the machine itself.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
@@ -46,16 +53,61 @@ function readBody(req, limit = 1024 * 1024) {
   });
 }
 
-function send(res, status, body, type = 'application/json') {
-  res.writeHead(status, { 'content-type': type + '; charset=utf-8' });
+function send(res, status, body, type = 'application/json', extraHeaders = {}) {
+  res.writeHead(status, { 'content-type': type + '; charset=utf-8', ...extraHeaders });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 
-function createServer() {
+function isLoopback(remoteAddress) {
+  const a = String(remoteAddress || '');
+  return a === '127.0.0.1' || a === '::1' || a.startsWith('127.') || a === '::ffff:127.0.0.1' || a.startsWith('::ffff:127.');
+}
+
+function tokenEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+// Decide whether a request may proceed. Loopback is always allowed. LAN
+// clients present the token as ?token= (first visit from the printed URL),
+// an Authorization bearer, or the cookie set after the first visit.
+// Returns { ok, setCookie?, redirect? }.
+function authorize({ remoteAddress, url, headers }, token) {
+  if (!token || isLoopback(remoteAddress)) return { ok: true };
+  const query = url.searchParams.get('token');
+  if (query && tokenEqual(query, token)) {
+    // Move the token out of the address bar into an HttpOnly cookie.
+    url.searchParams.delete('token');
+    return {
+      ok: true,
+      setCookie: `mp_token=${token}; HttpOnly; SameSite=Lax; Path=/`,
+      redirect: url.pathname + (url.searchParams.toString() ? '?' + url.searchParams : ''),
+    };
+  }
+  const bearer = (headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (bearer && tokenEqual(bearer, token)) return { ok: true };
+  const cookie = /(?:^|;\s*)mp_token=([^;]+)/.exec(headers.cookie || '');
+  if (cookie && tokenEqual(cookie[1], token)) return { ok: true };
+  return { ok: false };
+}
+
+function createServer({ token } = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
       const route = `${req.method} ${url.pathname}`;
+
+      const auth = authorize({ remoteAddress: req.socket.remoteAddress, url, headers: req.headers }, token);
+      if (!auth.ok) {
+        return send(res, 401,
+          '<title>Matterproof</title><p>Unauthorized. Open the exact link printed by <code>billable serve --lan</code> (it carries your access token).</p>',
+          'text/html');
+      }
+      if (auth.redirect) {
+        res.writeHead(302, { location: auth.redirect, 'set-cookie': auth.setCookie });
+        return res.end();
+      }
 
       if (route === 'GET /') {
         return send(res, 200, fs.readFileSync(path.join(__dirname, 'dashboard.html'), 'utf8'), 'text/html');
@@ -229,12 +281,24 @@ function createServer() {
   });
 }
 
-function serve({ port = 4321, host = '127.0.0.1' } = {}) {
-  const server = createServer();
+function serve({ port = 4321, host = '127.0.0.1', token } = {}) {
+  const server = createServer({ token });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve(server));
   });
 }
 
-module.exports = { createServer, serve };
+// Non-internal IPv4 addresses, for printing reachable LAN URLs.
+function lanAddresses() {
+  const os = require('os');
+  const out = [];
+  for (const ifaces of Object.values(os.networkInterfaces())) {
+    for (const i of ifaces || []) {
+      if (i.family === 'IPv4' && !i.internal) out.push(i.address);
+    }
+  }
+  return out;
+}
+
+module.exports = { createServer, serve, authorize, isLoopback, lanAddresses };

@@ -413,6 +413,46 @@ test('payment email: branded template and SendGrid payload', async () => {
   assert.match(noKey.message, /SendGrid not configured/);
 });
 
+test('LAN auth: loopback exempt, token via query/bearer/cookie, rejects wrong token', async () => {
+  const { authorize, isLoopback, createServer } = require('../src/server');
+  const TOKEN = 'a'.repeat(32);
+  const u = (path) => new URL(path, 'http://localhost');
+
+  assert.ok(isLoopback('127.0.0.1') && isLoopback('::1') && isLoopback('::ffff:127.0.0.1'));
+  assert.ok(!isLoopback('192.168.1.20'));
+
+  // No token configured -> open (loopback-only bind).
+  assert.strictEqual(authorize({ remoteAddress: '192.168.1.20', url: u('/'), headers: {} }, undefined).ok, true);
+  // Loopback always allowed even with a token set (hooks + extension).
+  assert.strictEqual(authorize({ remoteAddress: '127.0.0.1', url: u('/'), headers: {} }, TOKEN).ok, true);
+  // LAN without credentials -> denied.
+  assert.strictEqual(authorize({ remoteAddress: '192.168.1.20', url: u('/'), headers: {} }, TOKEN).ok, false);
+  // Query token -> allowed, cookie set, token stripped from the redirect URL.
+  const q = authorize({ remoteAddress: '192.168.1.20', url: u(`/?from=2026-07-01&token=${TOKEN}`), headers: {} }, TOKEN);
+  assert.strictEqual(q.ok, true);
+  assert.match(q.setCookie, /mp_token=.*HttpOnly/);
+  assert.strictEqual(q.redirect, '/?from=2026-07-01');
+  // Bearer and cookie both work; wrong values don't.
+  assert.strictEqual(authorize({ remoteAddress: '10.0.0.5', url: u('/api/entries'), headers: { authorization: `Bearer ${TOKEN}` } }, TOKEN).ok, true);
+  assert.strictEqual(authorize({ remoteAddress: '10.0.0.5', url: u('/api/entries'), headers: { cookie: `x=1; mp_token=${TOKEN}` } }, TOKEN).ok, true);
+  assert.strictEqual(authorize({ remoteAddress: '10.0.0.5', url: u('/api/entries'), headers: { cookie: 'mp_token=' + 'b'.repeat(32) } }, TOKEN).ok, false);
+  assert.strictEqual(authorize({ remoteAddress: '10.0.0.5', url: u(`/?token=${'b'.repeat(32)}`), headers: {} }, TOKEN).ok, false);
+
+  // Integration: token-enabled server still serves loopback without auth,
+  // and never leaks secrets through the config API.
+  store.writeConfig({ ...store.readConfig(), serveToken: TOKEN, sendgridApiKey: 'SG.secret' });
+  const server = createServer({ token: TOKEN });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    assert.strictEqual((await fetch(base + '/api/entries')).status, 200);
+    const cfg = await (await fetch(base + '/api/config')).json();
+    assert.ok(!('serveToken' in cfg) && !('sendgridApiKey' in cfg));
+  } finally {
+    server.close();
+  }
+});
+
 test('dashboard server: entries, override, capture API', async () => {
   const { createServer } = require('../src/server');
   const server = createServer();

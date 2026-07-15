@@ -17,7 +17,9 @@ Commands:
   init [--global]              Install Claude Code hooks (project or user settings)
                                and create the config file
   serve [--port 4321]          Open the review dashboard (local only) with
-                               entry review, write-offs, and exports
+        [--lan] [--new-token]  entry review, write-offs, payments, exports;
+                               --lan serves your network with a token gate
+                               (use from your phone), --new-token rotates it
   log                          (used by hooks) read a hook payload from stdin
                                and record it in the ledger
   add --minutes N --desc TEXT  Record a manual entry (e.g. Claude chat / Cowork work)
@@ -124,11 +126,34 @@ async function main() {
     }
 
     case 'serve': {
-      const { serve } = require('../src/server');
+      const { serve, lanAddresses } = require('../src/server');
       const port = Number(args.port) || 4321;
-      await serve({ port });
-      console.log(`Matterproof dashboard: http://127.0.0.1:${port}`);
-      console.log('Local only — the ledger never leaves this machine. Ctrl+C to stop.');
+      const host = args.host || (args.lan ? '0.0.0.0' : '127.0.0.1');
+      const lanMode = host !== '127.0.0.1';
+      let token;
+      if (lanMode) {
+        if (args['new-token'] || !config.serveToken) {
+          config.serveToken = require('crypto').randomBytes(16).toString('hex');
+          store.writeConfig(config);
+          if (args['new-token']) console.log('Rotated the access token — old links stop working.');
+        }
+        token = config.serveToken;
+      }
+      await serve({ port, host, token });
+      if (lanMode) {
+        console.log('Matterproof dashboard (LAN mode, token required off this machine):');
+        for (const addr of lanAddresses()) {
+          console.log(`  http://${addr}:${port}/?token=${token}`);
+        }
+        console.log(`  http://127.0.0.1:${port}  (this machine, no token needed)`);
+        console.log('\nOpen the token link on your phone once — after that a cookie keeps you signed in.');
+        console.log('Use only on networks you trust (traffic is plain HTTP on your LAN).');
+        console.log('Rotate the token anytime: billable serve --lan --new-token. Ctrl+C to stop.');
+      } else {
+        console.log(`Matterproof dashboard: http://127.0.0.1:${port}`);
+        console.log('Local only — the ledger never leaves this machine. Ctrl+C to stop.');
+        console.log('Phone access on your network: billable serve --lan');
+      }
       return new Promise(() => {}); // keep the server alive
     }
 

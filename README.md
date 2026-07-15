@@ -59,10 +59,16 @@ billable report --format html --out statement.html
 
 `billable serve` opens a local review queue: filter by period and client,
 edit hours and narratives inline, mark entries **Reviewed** or **No charge**,
-and export CSV / LEDES / statements — the attorney-facing surface for the
-whole system. It also exposes a localhost capture API (`POST /api/log`) that
-future capture surfaces (browser extension, desktop agent, e-mail digests)
-can write to.
+generate/settle payment requests, and export CSV / LEDES / statements — the
+attorney-facing surface for the whole system. It also exposes a localhost
+capture API (`POST /api/log`) that capture surfaces (the browser extension,
+desktop agents) write to.
+
+**From your phone:** `billable serve --lan` binds to your network and prints
+a tokenized URL — open it once on your phone and a cookie keeps you signed
+in. Loopback capture (hooks, extension) needs no token; everything
+off-machine does. Rotate the token with `--new-token`. Plain HTTP on your
+LAN, so trusted networks only — see [PRIVACY.md](PRIVACY.md).
 
 ## Capture surfaces
 
@@ -187,6 +193,7 @@ tenths. Every derived entry then awaits your review.
 ```
 billable init [--global]        Install Claude Code capture hooks + create config
 billable serve [--port 4321]    Review dashboard + capture API (local only)
+               [--lan]          ...or token-gated on your LAN (phone access)
 billable log                    (called by hooks) record one event from stdin
 billable add                    Record a manual time entry
 billable import <file>          Import a claude.ai data export

@@ -15,7 +15,18 @@ All data is stored locally in `~/.billable/` (or `$BILLABLE_HOME`):
 | `config.json` | Rates, firm identifiers, client/matter mappings — and, if you connect Clio, your OAuth tokens (treat this file like a credential) |
 
 There is no cloud component, no telemetry, and no analytics. The dashboard
-server binds to `127.0.0.1` only — it is not reachable from other machines.
+server binds to `127.0.0.1` by default — not reachable from other machines.
+
+**LAN mode** (`billable serve --lan`) is opt-in and serves the dashboard to
+your local network so you can use it from a phone. Off-machine requests must
+present a random 128-bit access token (embedded in the printed URL, then
+carried by an HttpOnly cookie); loopback traffic — Claude Code hooks and the
+browser extension — stays exempt. The token lives in `config.json`
+(`serveToken`), is compared in constant time, and is never exposed through
+the config API; rotate it with `billable serve --lan --new-token`. Traffic
+is plain HTTP on your LAN, so use it only on networks you trust — on
+untrusted networks, prefer a WireGuard/Tailscale tunnel to the machine and
+keep the default loopback bind.
 The only outbound network calls in the codebase are the ones you explicitly
 invoke with `billable clio ...`, which send reviewed time entries (dates,
 hours, narratives) to your own Clio account over TLS. The browser extension
