@@ -8,6 +8,12 @@
 // the serve token (query param on first visit -> HttpOnly cookie after);
 // loopback requests stay exempt so Claude Code hooks and the browser
 // extension keep working unauthenticated on the machine itself.
+//
+// Loopback is not the same as trusted, though: any page open in the
+// attorney's browser can talk to 127.0.0.1. Three checks below blunt that —
+// a Host allowlist stops DNS rebinding, fetch-metadata/Origin checks refuse
+// cross-site pages, and POSTs must be JSON, which a web page cannot send
+// cross-origin without a CORS preflight this server never answers.
 
 const crypto = require('crypto');
 const fs = require('fs');
@@ -63,6 +69,35 @@ function isLoopback(remoteAddress) {
   return a === '127.0.0.1' || a === '::1' || a.startsWith('127.') || a === '::ffff:127.0.0.1' || a.startsWith('::ffff:127.');
 }
 
+// Hosts the server will answer to. Loopback always; in LAN mode also the
+// machine's own LAN addresses (the phone follows the printed IP URL). A DNS
+// name that rebinds to us matches neither, so rebinding attacks get a 403.
+function hostAllowed(host, lanMode) {
+  const name = String(host || '').toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  if (name === 'localhost' || name === '::1' || name.startsWith('127.')) return true;
+  return !!lanMode && lanAddresses().includes(name);
+}
+
+// Refuse requests driven by another site. Modern browsers tag every request
+// with Sec-Fetch-Site; anything but same-origin/none means a cross-site page
+// is behind it. Older browsers send Origin on POSTs: loopback origins (and
+// installed extensions, which are already trusted local code) are fine,
+// everything else — including "null" — is refused.
+function crossSiteDenied(headers) {
+  const site = String(headers['sec-fetch-site'] || '').toLowerCase();
+  if (site && site !== 'same-origin' && site !== 'none') return true;
+  const origin = headers.origin;
+  if (!origin) return false;
+  try {
+    const u = new URL(origin);
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (h === 'localhost' || h === '::1' || h.startsWith('127.')) return false;
+    return !['chrome-extension:', 'moz-extension:', 'edge-extension:', 'safari-web-extension:'].includes(u.protocol);
+  } catch {
+    return true; // unparseable Origin -> not one of ours
+  }
+}
+
 function tokenEqual(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
   const hb = crypto.createHash('sha256').update(String(b)).digest();
@@ -92,11 +127,27 @@ function authorize({ remoteAddress, url, headers }, token) {
   return { ok: false };
 }
 
-function createServer({ token } = {}) {
+function createServer({ token, lanMode = false } = {}) {
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
       const route = `${req.method} ${url.pathname}`;
+
+      // Host allowlist + cross-site rejection run for every request,
+      // loopback included — the threat here is the attorney's own browser.
+      if (!hostAllowed(req.headers.host, lanMode)) {
+        return send(res, 403, { error: 'Refused: Host is not an address of this machine.' });
+      }
+      if (crossSiteDenied(req.headers)) {
+        return send(res, 403, { error: 'Refused: cross-site request.' });
+      }
+      // Every POST must carry a JSON content type. A web page cannot send
+      // one cross-origin without a CORS preflight, and this server never
+      // answers preflights — so drive-by form/fetch POSTs die here.
+      if (req.method === 'POST' &&
+          !/^\s*application\/json\s*(;|$)/i.test(req.headers['content-type'] || '')) {
+        return send(res, 415, { error: 'POST requires content-type: application/json' });
+      }
 
       const auth = authorize({ remoteAddress: req.socket.remoteAddress, url, headers: req.headers }, token);
       if (!auth.ok) {
@@ -131,9 +182,22 @@ function createServer({ token } = {}) {
       if (route === 'POST /api/override') {
         const { id, ...patch } = JSON.parse(await readBody(req));
         if (!id) return send(res, 400, { error: 'id required' });
+        // The server enforces its own invariants (the dashboard validates
+        // too, but this API is reachable from scripts and extensions):
+        // hours bounded, booleans coerced, strings capped — a bad write
+        // here silently poisons invoices, LEDES, and payment links.
         const allowed = {};
-        for (const k of ['reviewed', 'writeOff', 'hours', 'description', 'client', 'matter', 'code']) {
-          if (k in patch) allowed[k] = patch[k];
+        if ('reviewed' in patch) allowed.reviewed = !!patch.reviewed;
+        if ('writeOff' in patch) allowed.writeOff = !!patch.writeOff;
+        if ('hours' in patch) {
+          const hours = Number(patch.hours);
+          if (!Number.isFinite(hours) || hours < 0 || hours > 24) {
+            return send(res, 400, { error: 'hours must be a finite number in [0, 24]' });
+          }
+          allowed.hours = hours;
+        }
+        for (const k of ['description', 'client', 'matter', 'code']) {
+          if (k in patch) allowed[k] = String(patch[k]).slice(0, 1000);
         }
         return send(res, 200, { id, override: store.writeOverride(id, allowed) });
       }
@@ -146,16 +210,22 @@ function createServer({ token } = {}) {
         let event = null;
         if (payload.hook_event_name) {
           event = eventFromHookPayload(payload);
-        } else if (payload.type === 'manual' && payload.minutes > 0 && payload.description) {
+        } else if (payload.type === 'manual') {
+          // Cap at 16 hours: nobody works longer in one manual entry, and
+          // unbounded minutes would mint absurd invoice lines.
+          const minutes = Number(payload.minutes);
+          if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 960 || !payload.description) {
+            return send(res, 400, { error: 'manual events need a description and minutes in (0, 960]' });
+          }
           event = {
             ts: payload.ts || new Date().toISOString(),
             type: 'manual',
-            minutes: Number(payload.minutes),
+            minutes,
             description: String(payload.description).slice(0, 1000),
-            client: payload.client,
-            matter: payload.matter,
-            code: payload.code,
-            source: payload.source || 'api',
+            client: payload.client ? String(payload.client).slice(0, 200) : undefined,
+            matter: payload.matter ? String(payload.matter).slice(0, 200) : undefined,
+            code: payload.code ? String(payload.code).slice(0, 20) : undefined,
+            source: payload.source ? String(payload.source).slice(0, 40) : 'api',
           };
         }
         if (!event) return send(res, 400, { error: 'unrecognized event' });
@@ -239,7 +309,24 @@ function createServer({ token } = {}) {
         const patch = JSON.parse(await readBody(req));
         const config = store.readConfig();
         for (const k of CONFIG_KEYS) {
-          if (k in patch) config[k] = NUMERIC_KEYS.includes(k) ? Number(patch[k]) : patch[k];
+          if (!(k in patch)) continue;
+          if (NUMERIC_KEYS.includes(k)) {
+            const n = Number(patch[k]);
+            if (!Number.isFinite(n) || n < 0) {
+              return send(res, 400, { error: `${k} must be a finite, non-negative number` });
+            }
+            config[k] = n;
+          } else if (k === 'lawpayPageUrl') {
+            // The payment page must stay https: anything weaker exposes the
+            // client's card payment to interception (see issue #5).
+            const v = String(patch[k]);
+            if (v && !v.startsWith('https://')) {
+              return send(res, 400, { error: 'lawpayPageUrl must be an https:// URL' });
+            }
+            config[k] = v;
+          } else {
+            config[k] = patch[k];
+          }
         }
         store.writeConfig(config);
         return send(res, 200, { ok: true });
@@ -282,7 +369,7 @@ function createServer({ token } = {}) {
 }
 
 function serve({ port = 4321, host = '127.0.0.1', token } = {}) {
-  const server = createServer({ token });
+  const server = createServer({ token, lanMode: host !== '127.0.0.1' });
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve(server));
@@ -301,4 +388,4 @@ function lanAddresses() {
   return out;
 }
 
-module.exports = { createServer, serve, authorize, isLoopback, lanAddresses };
+module.exports = { createServer, serve, authorize, isLoopback, hostAllowed, crossSiteDenied, lanAddresses };
