@@ -123,7 +123,12 @@ function finishTask(task, config) {
 // and write-offs price correctly.
 function applyOverride(entry, o, config) {
   if (o) {
-    if (o.hours != null) entry.hours = Number(o.hours);
+    // Defense in depth: ignore a poisoned hours override rather than
+    // letting NaN/negative amounts flow into invoices and payment links.
+    if (o.hours != null) {
+      const hours = Number(o.hours);
+      if (Number.isFinite(hours) && hours >= 0) entry.hours = hours;
+    }
     if (o.description) entry.description = String(o.description);
     if (o.client) entry.client = String(o.client);
     if (o.matter) entry.matter = String(o.matter);

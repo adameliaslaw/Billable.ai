@@ -16,6 +16,10 @@ All data is stored locally in `~/.billable/` (or `$BILLABLE_HOME`):
 
 There is no cloud component, no telemetry, and no analytics. The dashboard
 server binds to `127.0.0.1` by default — not reachable from other machines.
+Loopback is still hardened against your own browser: the server only answers
+requests addressed to it by a local hostname (blocking DNS rebinding),
+refuses cross-site requests, and accepts POSTs only as JSON — so a web page
+you visit cannot drive the API.
 
 **LAN mode** (`billable serve --lan`) is opt-in and serves the dashboard to
 your local network so you can use it from a phone. Off-machine requests must
@@ -30,7 +34,8 @@ keep the default loopback bind.
 The only outbound network calls in the codebase are the ones you explicitly
 invoke with `billable clio ...`, which send reviewed time entries (dates,
 hours, narratives) to your own Clio account over TLS. The browser extension
-posts only to `127.0.0.1`.
+posts only to `127.0.0.1`, and keeps its settings (including client/matter
+names) in `chrome.storage.local` — nothing is synced to a browser account.
 
 ## What is captured, and how to narrow it
 
@@ -51,8 +56,9 @@ posts only to `127.0.0.1`.
 
 ## Things you should still do
 
-- Ledger files inherit your filesystem's protections. Use full-disk
-  encryption and OS user separation as you would for any client file.
+- Ledger files are written owner-only (`0600`, and the data directory is
+  `0700`). Use full-disk encryption and OS user separation as you would for
+  any client file.
 - Exports (CSV, LEDES, HTML statements) contain narratives — once exported,
   their handling is up to you and your billing system's security.
 - Deleting a ledger line deletes the record; the ledger is yours. For an

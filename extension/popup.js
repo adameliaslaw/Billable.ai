@@ -3,7 +3,7 @@
 const DEFAULTS = { enabled: true, port: 4321, client: '', matter: '' };
 const $ = (id) => document.getElementById(id);
 
-chrome.storage.sync.get(DEFAULTS, (s) => {
+chrome.storage.local.get(DEFAULTS, (s) => {
   $('enabled').checked = !!s.enabled;
   $('port').value = s.port;
   $('client').value = s.client;
@@ -12,7 +12,7 @@ chrome.storage.sync.get(DEFAULTS, (s) => {
 });
 
 function save() {
-  chrome.storage.sync.set({
+  chrome.storage.local.set({
     enabled: $('enabled').checked,
     port: Number($('port').value) || 4321,
     client: $('client').value.trim(),

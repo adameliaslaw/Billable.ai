@@ -7,6 +7,20 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+// Everything under the home directory is client-confidential, and
+// config.json holds API keys and OAuth tokens: write files owner-only and
+// keep the directory user-only, including files created before this
+// hardening landed (plain writeFileSync would respect the umask, typically
+// leaving 0644 world-readable files).
+function ensureHome() {
+  fs.mkdirSync(homeDir(), { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(homeDir(), 0o700); } catch { /* best effort (Windows) */ }
+}
+
+function tightenPerms(file) {
+  try { fs.chmodSync(file, 0o600); } catch { /* best effort (Windows) */ }
+}
+
 function homeDir() {
   return process.env.BILLABLE_HOME || path.join(os.homedir(), '.billable');
 }
@@ -53,13 +67,15 @@ function readConfig() {
 }
 
 function writeConfig(config) {
-  fs.mkdirSync(homeDir(), { recursive: true });
-  fs.writeFileSync(configPath(), JSON.stringify(config, null, 2) + '\n');
+  ensureHome();
+  fs.writeFileSync(configPath(), JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+  tightenPerms(configPath());
 }
 
 function appendEvent(event) {
-  fs.mkdirSync(homeDir(), { recursive: true });
-  fs.appendFileSync(ledgerPath(), JSON.stringify(event) + '\n');
+  ensureHome();
+  fs.appendFileSync(ledgerPath(), JSON.stringify(event) + '\n', { mode: 0o600 });
+  tightenPerms(ledgerPath());
 }
 
 function readEvents() {
@@ -96,8 +112,9 @@ function readOverrides() {
 function writeOverride(id, patch) {
   const all = readOverrides();
   all[id] = { ...all[id], ...patch };
-  fs.mkdirSync(homeDir(), { recursive: true });
-  fs.writeFileSync(overridesPath(), JSON.stringify(all, null, 2) + '\n');
+  ensureHome();
+  fs.writeFileSync(overridesPath(), JSON.stringify(all, null, 2) + '\n', { mode: 0o600 });
+  tightenPerms(overridesPath());
   return all[id];
 }
 

@@ -3,6 +3,7 @@
 
 const assert = require('assert');
 const fs = require('fs');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -465,6 +466,7 @@ test('dashboard server: entries, override, capture API', async () => {
     // Capture a manual event through the API, then see it in entries.
     const logRes = await fetch(base + '/api/log', {
       method: 'POST',
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ type: 'manual', minutes: 30, description: 'API-captured research', client: 'Acme' }),
     });
     assert.strictEqual(logRes.status, 200);
@@ -476,6 +478,7 @@ test('dashboard server: entries, override, capture API', async () => {
     // Review it via override and confirm it sticks.
     await fetch(base + '/api/override', {
       method: 'POST',
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: entry.id, reviewed: true, hours: 0.4 }),
     });
     const after = await (await fetch(base + '/api/entries')).json();
@@ -486,13 +489,19 @@ test('dashboard server: entries, override, capture API', async () => {
     const ledes = await (await fetch(base + '/export.ledes')).text();
     assert.match(ledes, /^LEDES1998B\[\]/);
 
-    const bad = await fetch(base + '/api/log', { method: 'POST', body: '{"nope":1}' });
+    const bad = await fetch(base + '/api/log', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"nope":1}',
+    });
     assert.strictEqual(bad.status, 400);
 
     // Payment loop over HTTP: link from reviewed entries -> listed -> paid.
     store.writeConfig({ ...store.readConfig(), lawpayPageUrl: 'https://secure.lawpay.com/pages/t/operating', rate: 100 });
     const linkRes = await fetch(base + '/api/lawpay/link', {
-      method: 'POST', body: JSON.stringify({ client: 'Acme' }),
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client: 'Acme' }),
     });
     assert.strictEqual(linkRes.status, 200);
     const link = await linkRes.json();
@@ -503,14 +512,18 @@ test('dashboard server: entries, override, capture API', async () => {
     assert.ok(listed && !listed.paid);
     assert.strictEqual(reqData.outstandingCents >= link.amountCents, true);
     const paidRes = await fetch(base + '/api/requests/paid', {
-      method: 'POST', body: JSON.stringify({ reference: link.reference }),
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reference: link.reference }),
     });
     assert.strictEqual(paidRes.status, 200);
     const after2 = await (await fetch(base + '/api/requests')).json();
     assert.strictEqual(after2.requests.find((r) => r.reference === link.reference).paid, true);
     // Second link for the same entries: everything is already billed.
     const again = await fetch(base + '/api/lawpay/link', {
-      method: 'POST', body: JSON.stringify({ client: 'Acme' }),
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client: 'Acme' }),
     });
     assert.strictEqual(again.status, 400);
   } finally {
@@ -555,6 +568,131 @@ test('CLI end to end: log -> status -> report', () => {
   run(['config', 'capturePrompts', 'true']);
   const ledger = fs.readFileSync(path.join(process.env.BILLABLE_HOME, 'ledger.jsonl'), 'utf8');
   assert.ok(!ledger.includes('SECRET CLIENT FACTS'));
+});
+
+test('server hardening: Host allowlist, fetch-metadata checks, JSON-only POSTs', async () => {
+  const { createServer } = require('../src/server');
+  const server = createServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  // Raw helper: fetch() forbids setting Host/Origin/Sec-Fetch-* headers,
+  // which are exactly the ones an attacker can't control either.
+  const raw = (headers, method = 'GET', path = '/', body) => new Promise((resolve, reject) => {
+    const req = http.request(base + path, { method, headers }, (res) => {
+      let data = '';
+      res.on('data', (chunk) => (data += chunk));
+      res.on('end', () => resolve({ status: res.statusCode, body: data }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+  try {
+    // DNS rebinding: a Host that isn't loopback is refused even from 127.0.0.1.
+    assert.strictEqual((await raw({ host: 'evil.example' })).status, 403);
+    assert.strictEqual((await raw({ host: `localhost:${server.address().port}` })).status, 200);
+    // Cross-site pages are refused; loopback origins are not.
+    assert.strictEqual((await raw({ 'sec-fetch-site': 'cross-site' })).status, 403);
+    assert.strictEqual((await raw({ 'sec-fetch-site': 'same-site' })).status, 403);
+    assert.strictEqual((await raw({ origin: 'https://evil.example' })).status, 403);
+    assert.strictEqual((await raw({ origin: 'null' })).status, 403);
+    assert.strictEqual((await raw({ origin: base })).status, 200);
+    // POSTs must be JSON: browsers won't send that cross-origin without a
+    // preflight this server never answers (kills drive-by form/fetch CSRF).
+    assert.strictEqual(
+      (await raw({ 'content-type': 'text/plain' }, 'POST', '/api/override', '{"id":"x"}')).status, 415);
+    assert.strictEqual(
+      (await raw({ 'content-type': 'application/x-www-form-urlencoded' }, 'POST', '/api/config', 'rate=1')).status, 415);
+    assert.strictEqual(
+      (await raw({}, 'POST', '/api/override', '{"id":"x"}')).status, 415);
+  } finally {
+    server.close();
+  }
+});
+
+test('API validation: override hours bounded, log minutes capped, config numerics finite', async () => {
+  const { createServer } = require('../src/server');
+  const server = createServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (path, body) => fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    // /api/override: hours must be a finite number in [0, 24] (issue #6).
+    assert.strictEqual((await post('/api/override', { id: 'x', hours: 'abc' })).status, 400);
+    assert.strictEqual((await post('/api/override', { id: 'x', hours: -5 })).status, 400);
+    assert.strictEqual((await post('/api/override', { id: 'x', hours: 99999 })).status, 400);
+    assert.strictEqual((await post('/api/override', { id: 'x', hours: 25 })).status, 400);
+    const ok = await post('/api/override', { id: 'x', hours: 1.5, reviewed: 1 });
+    assert.strictEqual(ok.status, 200);
+    assert.deepStrictEqual((await ok.json()).override, { reviewed: true, hours: 1.5 }); // booleans coerced
+    // /api/log: manual minutes in (0, 960]; NaN and 1e9 rejected.
+    assert.strictEqual((await post('/api/log', { type: 'manual', minutes: 1e9, description: 'x' })).status, 400);
+    assert.strictEqual((await post('/api/log', { type: 'manual', minutes: 'abc', description: 'x' })).status, 400);
+    assert.strictEqual((await post('/api/log', { type: 'manual', minutes: -3, description: 'x' })).status, 400);
+    // /api/config: numerics must be finite and non-negative.
+    assert.strictEqual((await post('/api/config', { rate: 'abc' })).status, 400);
+    assert.strictEqual((await post('/api/config', { rate: -100 })).status, 400);
+    assert.strictEqual((await post('/api/config', { rate: 0 })).status, 200);
+    // lawpayPageUrl must be https (payment-page swap hardening, issue #5).
+    assert.strictEqual((await post('/api/config', { lawpayPageUrl: 'http://evil.example/pay' })).status, 400);
+    assert.strictEqual((await post('/api/config', { lawpayPageUrl: 'https://secure.lawpay.com/pages/t/operating' })).status, 200);
+  } finally {
+    server.close();
+  }
+});
+
+test('applyOverride ignores non-finite/negative hours (defense in depth)', () => {
+  const { entryId } = require('../src/entries');
+  const config = { ...store.DEFAULT_CONFIG, rate: 100 };
+  const events = [
+    { ts: '2026-07-15T10:00:00.000Z', type: 'prompt', session: 's-nan', detail: 'x' },
+    { ts: '2026-07-15T10:06:00.000Z', type: 'stop', session: 's-nan' },
+  ];
+  const id = entryId('s-nan', '2026-07-15T10:00:00.000Z');
+  assert.strictEqual(buildEntries(events, config)[0].hours, 0.1);
+  // A poisoned override (hand-edited file, old bug) must not reach invoices.
+  for (const bad of ['abc', -5, NaN]) {
+    const e = buildEntries(events, config, { [id]: { hours: bad } })[0];
+    assert.strictEqual(e.hours, 0.1);
+    assert.strictEqual(e.amount, 10);
+  }
+});
+
+test('ledger files and data directory are written owner-only (0600/0700)', () => {
+  store.writeConfig(store.readConfig());
+  store.appendEvent({ ts: '2026-07-15T10:00:00Z', type: 'manual', minutes: 5, description: 'perm check' });
+  store.writeOverride('perm-check', { reviewed: true });
+  if (process.platform !== 'win32') {
+    for (const f of [store.configPath(), store.ledgerPath(), store.overridesPath()]) {
+      assert.strictEqual(fs.statSync(f).mode & 0o777, 0o600, f);
+    }
+    assert.strictEqual(fs.statSync(store.homeDir()).mode & 0o777, 0o700);
+  }
+});
+
+test('config CLI masks secrets unless --reveal', () => {
+  const bin = path.resolve(__dirname, '..', 'bin', 'billable.js');
+  const env = { ...process.env };
+  const run = (args) => execFileSync('node', [bin, ...args], { env, encoding: 'utf8' });
+
+  // Setting a secret does not echo the value back.
+  assert.ok(!run(['config', 'sendgridApiKey', 'SG.supersecret-test']).includes('SG.supersecret-test'));
+  assert.ok(!run(['config', 'serveToken', 'tok-secret-test']).includes('tok-secret-test'));
+  // The full dump and single-key reads are masked...
+  const dump = run(['config']);
+  assert.ok(!dump.includes('SG.supersecret-test'));
+  assert.ok(!dump.includes('tok-secret-test'));
+  assert.match(dump, /--reveal/);
+  assert.ok(!run(['config', 'sendgridApiKey']).includes('SG.supersecret-test'));
+  // ...unless explicitly revealed. Values are really stored (not lost).
+  assert.match(run(['config', '--reveal']), /SG\.supersecret-test/);
+  assert.match(run(['config', 'serveToken', '--reveal']), /tok-secret-test/);
+  // Non-secret values still print in full.
+  assert.match(run(['config', 'rate']), /\d/);
 });
 
 process.on('exit', () => {
