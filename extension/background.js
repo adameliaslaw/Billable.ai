@@ -4,13 +4,21 @@
 // (not in the content script) so host_permissions apply. Everything stays on
 // 127.0.0.1.
 
+// Settings — including client/matter names — live in chrome.storage.local.
+// chrome.storage.sync would silently upload them to the signed-in Google
+// account and every synced device, breaking the "nothing leaves your
+// machine" privacy model (issue #3).
 const DEFAULTS = { enabled: true, port: 4321, client: '', matter: '' };
 
 function settings() {
   return new Promise((resolve) => {
-    chrome.storage.sync.get(DEFAULTS, (items) => resolve(items || DEFAULTS));
+    chrome.storage.local.get(DEFAULTS, (items) => resolve(items || DEFAULTS));
   });
 }
+
+// One-time cleanup: earlier versions kept these settings in
+// chrome.storage.sync; purge the old synced copy from the Google account.
+chrome.storage.sync.remove(Object.keys(DEFAULTS));
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg && msg.kind === 'matterproof-prompt') {

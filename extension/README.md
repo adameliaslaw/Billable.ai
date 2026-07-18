@@ -9,7 +9,10 @@ Claude Code sessions.
 **Privacy:** events are posted only to `http://127.0.0.1:<port>` on your own
 machine. The extension makes no other network requests. If the local server
 isn't running, events are dropped (the toolbar icon shows `!`) — nothing is
-queued or sent elsewhere.
+queued or sent elsewhere. Settings — including the client/matter you choose
+in the popup — are kept in `chrome.storage.local` on this machine only,
+never `chrome.storage.sync`, so they are not uploaded to your Google
+account.
 
 ## Install (Chrome / Edge / Brave)
 

@@ -46,8 +46,10 @@ Commands:
   lawpay requests              List payment requests + outstanding balance
   lawpay paid <MP-reference>   Record that a payment request was paid
   config [key value]           Show config, or set a value (rate, aiCostPerHour,
-                               timekeeper, firmName, firmId, capturePrompts,
+         [--reveal]              timekeeper, firmName, firmId, capturePrompts,
                                incrementHours, minimumHours, idleCapMinutes, ...)
+                               Secret values (API keys, tokens) print masked
+                               unless --reveal is passed
   matter <dir> <client> <matter>   Bill work done in <dir> to a client/matter
 
 Data lives in ${store.homeDir()} (override with BILLABLE_HOME) and never
@@ -85,6 +87,30 @@ function readStdin() {
 
 function today() {
   return new Date().toISOString().slice(0, 10);
+}
+
+// Keys whose values are credentials. `billable config` masks them so
+// screen-shares, recorded demos, and scrollback captures don't leak them;
+// --reveal shows the stored values when you actually need them.
+const SECRET_KEYS = ['sendgridApiKey', 'clioClientSecret', 'serveToken'];
+const MASKED = '(set — hidden; pass --reveal to show)';
+
+function displayConfig(config, reveal) {
+  if (reveal) return config;
+  const out = {};
+  for (const [k, v] of Object.entries(config)) {
+    if (SECRET_KEYS.includes(k) && v) {
+      out[k] = MASKED;
+    } else if (k === 'clio' && v && typeof v === 'object') {
+      out[k] = { ...v };
+      for (const t of ['accessToken', 'refreshToken']) {
+        if (out[k][t]) out[k][t] = MASKED;
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 async function main() {
@@ -448,11 +474,12 @@ async function main() {
     case 'config': {
       const [key, value] = args._;
       if (!key) {
-        console.log(JSON.stringify(config, null, 2));
+        console.log(JSON.stringify(displayConfig(config, !!args.reveal), null, 2));
         return;
       }
       if (value === undefined) {
-        console.log(JSON.stringify(config[key], null, 2));
+        const shown = displayConfig({ [key]: config[key] }, !!args.reveal)[key];
+        console.log(JSON.stringify(shown, null, 2));
         return;
       }
       const numeric = ['rate', 'aiCostPerHour', 'incrementHours', 'minimumHours', 'idleCapMinutes'];
@@ -463,7 +490,7 @@ async function main() {
           ? value !== 'false'
           : value;
       store.writeConfig(config);
-      console.log(`${key} = ${JSON.stringify(config[key])}`);
+      console.log(`${key} = ${SECRET_KEYS.includes(key) ? '"********"' : JSON.stringify(config[key])}`);
       return;
     }
 
